@@ -2,13 +2,20 @@ package app.mocast.data
 
 import android.content.Context
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 /**
  * 每集一份译文缓存，按「语言 + 翻译模式 + 难度」分开。
  * 文件名 <episodeId>_<variant>.json，variant 来自 Settings.translationVariant。
+ *
+ * 0.4.9 起每行同时存「原文 + 译文」（v2 格式），切句规则以后再改也能按原文重新对上；
+ * 之前的纯译文数组（v1）继续读，原文留空、交给 TranslationAlign 兜底。
  */
 class TranslationCache(context: Context) {
+
+    /** 一行缓存：original 为空表示 v1 旧格式（只有译文）。 */
+    data class Line(val original: String, val text: String)
 
     private val dir = File(context.filesDir, "translations").apply { mkdirs() }
 
@@ -17,19 +24,31 @@ class TranslationCache(context: Context) {
         return File(dir, "${episodeId}_$safe.json")
     }
 
-    fun load(episodeId: String, variant: String): List<String>? {
+    fun loadLines(episodeId: String, variant: String): List<Line>? {
         val file = fileOf(episodeId, variant)
         if (!file.exists()) return null
         return runCatching {
             val arr = JSONArray(file.readText())
-            (0 until arr.length()).map { arr.optString(it) }
+            (0 until arr.length()).map { i ->
+                val item = arr.opt(i)
+                when (item) {
+                    is JSONObject -> Line(item.optString("o", ""), item.optString("t", ""))
+                    is String -> Line("", item)
+                    else -> Line("", arr.optString(i, ""))
+                }
+            }
         }.getOrNull()
     }
 
-    fun save(episodeId: String, variant: String, items: List<String>) {
+    fun save(episodeId: String, variant: String, originals: List<String>, texts: List<String>) {
         runCatching {
             val arr = JSONArray()
-            items.forEach { arr.put(it) }
+            texts.forEachIndexed { i, text ->
+                val obj = JSONObject()
+                obj.put("o", originals.getOrElse(i) { "" })
+                obj.put("t", text)
+                arr.put(obj)
+            }
             fileOf(episodeId, variant).writeText(arr.toString())
         }
     }

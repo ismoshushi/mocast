@@ -19,3 +19,29 @@ update.json
 # Sherpa-ONNX AAR（0.4.0 ASR）：手动下载到 app/libs/，不要入库
 app/libs/*.aar
 !app/libs/.gitkeep
+
+# Kotlin 增量编译缓存
+.kotlin/
+
+# 根目录调试残留：uiautomator dump、真机截图、探测数据，不入库
+/*.xml
+/*.png
+/*.txt
+/*.mp4
+/*.log
+
+# 翻译/生词调试用到的临时 json
+/kw.json
+/tr_cache.json
+/tr_new.json
+/tr_new2.json
+
+# 视频与素材工作目录（不是 App 资源）
+/promo-video/
+/promo-video-27/
+/shots/
+/wechat_article_images/
+/assets/
+
+# 公众号草稿
+/公众号发布_*.html

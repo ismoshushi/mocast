@@ -24,11 +24,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SettingsEthernet
@@ -70,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import app.mocast.BuildConfig
 import app.mocast.asr.AsrModel
 import app.mocast.data.AudioLang
+import app.mocast.data.KeywordLevel
 import app.mocast.data.ListBadgeMode
 import app.mocast.data.Settings
 import app.mocast.data.ThemeMode
@@ -104,8 +107,14 @@ fun SettingsScreen(
     onExportOpml: () -> Unit = {},
     opmlImportSummary: OpmlImportSummary? = null,
     onDismissOpmlSummary: () -> Unit = {},
+    /** 生词难度：生词模式只标超出这一层级的词。 */
+    onKeywordLevel: (KeywordLevel) -> Unit = {},
     /** 推荐节目：单独一页，点这一行进去挑。 */
-    onOpenRecommended: () -> Unit = {}
+    onOpenRecommended: () -> Unit = {},
+    /** 收听统计：单独一页，只读本机数据。 */
+    onOpenStats: () -> Unit = {},
+    /** 生词本：单独一页，列表 / 复习 / 导出 Anki。 */
+    onOpenWordBook: () -> Unit = {}
 ) {
     val settings = state.settings
     val version = displayVersion(BuildConfig.VERSION_NAME)
@@ -115,6 +124,7 @@ fun SettingsScreen(
     var badgeDialog by remember { mutableStateOf(false) }
     var audioLangDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
+    var levelDialog by remember { mutableStateOf(false) }
 
     val currentModel = AsrModel.from(settings.asrModel) ?: AsrModel.BASE
     val currentModelReady = currentModel.key in state.asrReadyModels
@@ -157,6 +167,23 @@ fun SettingsScreen(
                 translated = settings.ready
             )
 
+            GroupLabel("我的收听")
+            GroupCard {
+                ListRow(
+                    icon = Icons.Default.BarChart,
+                    title = "收听统计",
+                    sub = "听了多久、连了几天、攒了多少生词，都只在本机",
+                    value = null,
+                    first = true
+                ) { onOpenStats() }
+                ListRow(
+                    icon = Icons.Default.MenuBook,
+                    title = "生词本",
+                    sub = "播放页收的词都在这里：搜索、复习、导出 Anki",
+                    value = if (state.stats.wordCount > 0) "${state.stats.wordCount} 个" else null
+                ) { onOpenWordBook() }
+            }
+
             GroupLabel("订阅")
             GroupCard {
                 ListRow(
@@ -186,10 +213,21 @@ fun SettingsScreen(
                 ListRow(
                     icon = Icons.Default.Translate,
                     title = "翻译服务",
-                    sub = "OpenAI 兼容接口，Key 只存本机",
+                    sub = "OpenAI 兼容接口，Key 可留空、只存本机",
                     value = if (settings.ready) settings.model else "未配置",
                     first = true
                 ) { onOpenTranslation() }
+                ListRow(
+                    icon = Icons.Default.Label,
+                    title = "生词难度",
+                    sub = "生词模式只标超出这一层级的词",
+                    value = "${settings.keywordLevel.label} ${settings.keywordLevel.vocab}"
+                ) { levelDialog = true }
+                SwitchRow(
+                    title = "翻译自动续段",
+                    sub = "每段 45 条，播到段尾接着翻下一段",
+                    checked = settings.autoExtend
+                ) { onSaveSettings(settings.copy(autoExtend = it)) }
                 ListRow(
                     icon = Icons.Default.Subtitles,
                     title = "AI 字幕模型",
@@ -203,7 +241,7 @@ fun SettingsScreen(
                 ) { onSaveSettings(settings.copy(asrAuto = it)) }
             }
 
-            GroupLabel("收听")
+            GroupLabel("播放")
             GroupCard {
                 ListRow(
                     icon = Icons.Default.Speed,
@@ -498,6 +536,39 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { modelDialog = false }) { Text("完成") }
+            }
+        )
+    }
+
+    // 生词难度：只标超出所选层级的词；换档位后生词缓存按层级分开存。
+    if (levelDialog) {
+        AlertDialog(
+            onDismissRequest = { levelDialog = false },
+            title = { Text("生词难度") },
+            text = {
+                Column {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeywordLevel.entries.forEach { level ->
+                            FilterChip(
+                                selected = settings.keywordLevel == level,
+                                onClick = {
+                                    onKeywordLevel(level)
+                                    levelDialog = false
+                                },
+                                label = { Text("${level.label} ${level.vocab}") }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        settings.keywordLevel.hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { levelDialog = false }) { Text("取消") }
             }
         )
     }

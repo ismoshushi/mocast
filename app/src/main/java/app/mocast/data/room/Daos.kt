@@ -82,6 +82,10 @@ interface EpisodeDao {
     @Query("SELECT COUNT(*) FROM episodes")
     suspend fun count(): Int
 
+    /** 已听集数（statistics 页用；未听数 = count() - 本值）。 */
+    @Query("SELECT COUNT(*) FROM episodes WHERE played = 1")
+    suspend fun countPlayed(): Int
+
     @Query("SELECT COUNT(*) FROM episodes WHERE showId = :showId")
     suspend fun countByShow(showId: String): Int
 
@@ -290,4 +294,35 @@ interface WordDao {
 
     @Query("SELECT COUNT(*) FROM words")
     suspend fun count(): Int
+
+    /** 生词本列表一次取全部释义（按词分组在内存里做，不做 N+1 查询）。 */
+    @Query("SELECT * FROM word_senses")
+    suspend fun getAllSenses(): List<WordSenseEntity>
+}
+
+// ---------------------------------------------------------------------------
+// 收听统计（DB v4）
+// ---------------------------------------------------------------------------
+
+@Dao
+interface ListenDao {
+
+    @Query("SELECT * FROM listen_daily ORDER BY date DESC")
+    suspend fun getAll(): List<ListenDailyEntity>
+
+    @Query("SELECT * FROM listen_daily WHERE date = :date")
+    suspend fun getByDate(date: String): ListenDailyEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: ListenDailyEntity)
+
+    /** 当天累加：没有就插入，有就加上（一条 SQL，不用先读再写）。 */
+    @Query("INSERT OR REPLACE INTO listen_daily(date, seconds) VALUES(:date, COALESCE((SELECT seconds FROM listen_daily WHERE date = :date), 0) + :delta)")
+    suspend fun addSeconds(date: String, delta: Long)
+
+    @Query("SELECT COALESCE(SUM(seconds), 0) FROM listen_daily")
+    suspend fun totalSeconds(): Long
+
+    @Query("DELETE FROM listen_daily")
+    suspend fun deleteAll(): Unit
 }

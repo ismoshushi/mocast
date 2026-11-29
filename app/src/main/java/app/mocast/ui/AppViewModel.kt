@@ -17,6 +17,7 @@ import app.mocast.asr.AsrModel
 import app.mocast.asr.AsrModelManager
 import app.mocast.asr.AsrService
 import app.mocast.asr.AudioDecoder
+import app.mocast.asr.SubtitleSplitter
 import app.mocast.asr.TranscriptSource
 import app.mocast.data.Cue
 import app.mocast.data.DisplayMode
@@ -27,10 +28,14 @@ import app.mocast.data.Settings
 import app.mocast.data.SettingsStore
 import app.mocast.data.Show
 import app.mocast.data.ThemeMode
+import app.mocast.data.TranslationAlign
 import app.mocast.data.TranslationCache
+import app.mocast.data.TranscriptCache
+import app.mocast.data.SummaryCache
 import app.mocast.data.TranslationMode
 import app.mocast.data.room.DownloadEntity
 import app.mocast.data.room.RoomStore
+import app.mocast.data.room.WordSenseEntity
 import app.mocast.download.DownloadManager
 import app.mocast.download.DownloadProgress
 import app.mocast.download.DownloadState
@@ -40,6 +45,7 @@ import app.mocast.net.KeywordParser
 import app.mocast.net.Opml
 import app.mocast.net.OpmlImportSummary
 import app.mocast.net.ProxyConfig
+import app.mocast.net.SummaryClient
 import app.mocast.net.TranslationClient
 import app.mocast.net.TranslationEstimate
 import app.mocast.net.TranslationPricing
@@ -78,6 +84,10 @@ sealed interface Screen {
     data object About : Screen
     /** 0.4.1：推荐节目独立成页，从设置里点一行进去。 */
     data object Recommended : Screen
+    /** 收听统计页（设置里点一行进去）。 */
+    data object Stats : Screen
+    /** 生词本（设置里点一行进去）：列表、筛选、复习、导出。 */
+    data object WordBook : Screen
     data class ShowDetail(val showId: String) : Screen
     data class Player(val showId: String, val episodeId: String) : Screen
 }
@@ -85,6 +95,73 @@ sealed interface Screen {
 enum class TranscriptStatus { Idle, Loading, Ready, Empty, Error }
 
 enum class TranslationStatus { Idle, NoKey, Loading, Ready, Error }
+
+/** 本集总结的四种状态（0.4.7）。 */
+enum class SummaryStatus { Idle, Running, Ready, Error }
+
+/**
+ * 收听统计（只算本机能算的，不联网、不上报）。
+ *
+ * - [totalSeconds] 累计收听秒数（v4 表 listen_daily 全量求和）
+ * - [daily] 最近 7 天，按日期升序，缺的日期补 0，画柱状图直接用
+ * - [playedCount] 标成"已听"的集数；[unplayedCount] 反过来的未听集数
+ * - [wordCount] 生词本词条数（去重后的单词数）
+ * - [streakDays] 连续收听天数（含今天；今天还没听则从昨天往前算）
+ */
+data class ListenStats(
+    val totalSeconds: Long = 0L,
+    val daily: List<Pair<String, Long>> = emptyList(),
+    val playedCount: Int = 0,
+    val unplayedCount: Int = 0,
+    val wordCount: Int = 0,
+    val streakDays: Int = 0,
+    val loading: Boolean = false
+)
+
+/** 生词本列表的筛选项：全部 / 还没掌握的 / 已掌握。 */
+enum class WordFilter(val label: String) {
+    ALL("全部"),
+    LEARNING("待复习"),
+    MASTERED("已掌握")
+}
+
+/**
+ * 生词本里的一条：一个词 + 它的全部释义。
+ * 同一个词可能在好几集里被收过，每个释义都带原句和来源集，列表按词合并展示。
+ */
+data class WordEntry(
+    val word: String,
+    val level: String,
+    val addedAt: Long,
+    val reviewCount: Int,
+    val mastered: Boolean,
+    val senses: List<WordSenseEntity>
+) {
+    val primary: WordSenseEntity? get() = senses.firstOrNull()
+}
+
+/** 导出用的现成文件内容：UI 层只负责落盘和拉起分享。 */
+data class WordBookExport(val fileName: String, val text: String)
+
+/**
+ * 生词本页状态。
+ *
+ * - [entries] 全量词条（筛选和搜索在 UI 侧做，数据量小，切筛选不用读库）
+ * - [reviewing] 复习模式：一次只显示一张卡，先看词、点开再看释义
+ * - [reviewQueue] 进复习时把「未掌握」洗一遍，保证每次顺序不一样
+ */
+data class WordBookState(
+    val loading: Boolean = true,
+    val entries: List<WordEntry> = emptyList(),
+    val query: String = "",
+    val filter: WordFilter = WordFilter.ALL,
+    val reviewing: Boolean = false,
+    val reviewQueue: List<WordEntry> = emptyList(),
+    val reviewIndex: Int = 0,
+    val reviewKnown: Int = 0,
+    val revealed: Boolean = false,
+    val reviewDone: Boolean = false
+)
 
 data class UiState(
     val shows: List<Show> = emptyList(),
@@ -98,6 +175,10 @@ data class UiState(
     val collectedWords: Set<String> = emptySet(),
     /** 收藏本集生词后的结果提示（"新增 3 个，已有 5 个"），null 表示没有 */
     val wordCollectHint: String? = null,
+    /** 生词本页：列表 / 复习状态 */
+    val wordBook: WordBookState = WordBookState(),
+    /** 导出内容备好后的待分享文件；分享完置回 null */
+    val wordBookExport: WordBookExport? = null,
     val transcriptStatus: TranscriptStatus = TranscriptStatus.Idle,
     val translationStatus: TranslationStatus = TranslationStatus.Idle,
     val translationDone: Int = 0,
@@ -164,18 +245,29 @@ data class UiState(
     val testResult: String? = null,
     val testOk: Boolean? = null,
     // 0.4.0 P0 收尾：当前集整集翻译费用预估（字幕到齐后算，换模式重算）。
-    val translationEstimate: TranslationEstimate? = null
+    val translationEstimate: TranslationEstimate? = null,
+    // 0.4.7 本集总结：状态 / 正文 / 进度提示（「整理第 2/5 段」）/ 上次用的要求 / 错误文案。
+    val summaryStatus: SummaryStatus = SummaryStatus.Idle,
+    val summaryText: String = "",
+    val summaryNote: String = "",
+    val summaryPrompt: String = "",
+    val summaryError: String? = null,
+    /** 收听统计页的数据（进页面时拉一次，本地库读，不联网）。 */
+    val stats: ListenStats = ListenStats()
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // 0.4.0：Room 单例与 MoCastApp 共用（首次构造会跑一次性旧数据迁移）。
     private val roomStore = (app as? MoCastApp)?.roomStore ?: RoomStore(app)
-    private val repo = FeedRepository(roomStore, roomStore)
+    private val transcriptCache = TranscriptCache(app)
+    private val summaryCache = SummaryCache(app)
+    private val repo = FeedRepository(roomStore, roomStore, transcriptCache)
     private val downloadManager = (app as? MoCastApp)?.downloadManager
     private val settingsStore = SettingsStore(app)
     private val translationCache = TranslationCache(app)
     private val translator = TranslationClient()
+    private val summaryClient = SummaryClient()
     private val updateManager = UpdateManager(app, viewModelScope)
 
     private val _ui = MutableStateFlow(UiState(settings = settingsStore.load()))
@@ -190,6 +282,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var youtubeAudioAlternatives: Map<String, String> = emptyMap()
     private var ticker: Job? = null
     private var translationJob: Job? = null
+    private var summaryJob: Job? = null
     private var lastProgressSave = 0L
     /** 当前已翻到第几条（分段翻译的队尾），0 表示还没开翻 */
     private var segmentEnd = 0
@@ -204,7 +297,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _ui.update { it.copy(isPlaying = isPlaying) }
-            if (!isPlaying) saveCurrentProgress()
+            if (!isPlaying) saveProgressAsync()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -307,7 +400,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val now = System.currentTimeMillis()
                     if (now - lastProgressSave > 10_000) {
                         lastProgressSave = now
-                        saveCurrentProgress()
+                        saveProgressAsync()
                     }
                 }
                 // 睡眠定时倒计时显示（暂停时也继续走，关掉/到点才停）。
@@ -337,6 +430,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openSettings() {
         // 进设置页先把模型下载状态刷一遍（可能在别处下好/删过）。
         refreshAsrModels()
+        // 生词本入口要显示词数，顺手把统计里的计数刷新一下（只读本机库）。
+        refreshStats()
         _ui.update { it.copy(screen = Screen.Settings, error = null) }
     }
 
@@ -345,6 +440,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openAbout() = _ui.update { it.copy(screen = Screen.About, error = null) }
 
     fun openRecommended() = _ui.update { it.copy(screen = Screen.Recommended, error = null) }
+
+    /** 进统计页：立即切页面并把上一次数据标成 loading，IO 读库后覆盖。 */
+    fun openStats() {
+        _ui.update { it.copy(screen = Screen.Stats, error = null, stats = it.stats.copy(loading = true)) }
+        refreshStats()
+    }
+
+    /** 进生词本：先切页面，列表用 loading 占位，读库回来再铺。 */
+    fun openWordBook() {
+        _ui.update {
+            it.copy(
+                screen = Screen.WordBook,
+                error = null,
+                wordBook = it.wordBook.copy(loading = true, reviewing = false, reviewQueue = emptyList())
+            )
+        }
+        loadWordBook()
+    }
+
+    /** 重算统计：按天表 + 已听数 + 生词数，一次读库拼出来。 */
+    fun refreshStats() {
+        viewModelScope.launch {
+            val computed = withContext(Dispatchers.IO) {
+                runCatching {
+                    val total = repo.listenTotalSeconds()
+                    val rows = repo.listenDaily(7)
+                    val byDate = rows.associate { it.date to it.seconds }
+                    val today = java.time.LocalDate.now()
+                    val daily = (6 downTo 0).map { back ->
+                        val d = today.minusDays(back.toLong()).toString()
+                        d to (byDate[d] ?: 0L)
+                    }
+                    // 连续天数：从今天往回数；今天还没听就从昨天开始数。
+                    val allDates = repo.listenDaily(400).filter { it.seconds > 0 }.map { it.date }.toSet()
+                    var streak = 0
+                    var cursor = if (allDates.contains(today.toString())) today else today.minusDays(1)
+                    while (allDates.contains(cursor.toString())) {
+                        streak++
+                        cursor = cursor.minusDays(1)
+                    }
+                    ListenStats(
+                        totalSeconds = total,
+                        daily = daily,
+                        playedCount = repo.countPlayed(),
+                        unplayedCount = repo.countUnplayed(),
+                        wordCount = repo.wordCount(),
+                        streakDays = streak,
+                        loading = false
+                    )
+                }.getOrDefault(ListenStats(loading = false))
+            }
+            _ui.update { it.copy(stats = computed) }
+        }
+    }
 
     fun saveSettings(settings: Settings) {
         settingsStore.save(settings)
@@ -435,7 +584,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openEpisode(episode: Episode) {
+        // 换集前先把上一集听到哪存下来，否则一路「下一集」听过去，中间那些都没进度。
+        saveProgressAsync()
         translationJob?.cancel()
+        summaryJob?.cancel()
         segmentEnd = 0
         markedPlayedEpisodeId = null
         // 从队列里点的单集就是“正在播的”，播了就出队（队列弹窗点播、播完自动接队首都走这里）。
@@ -464,6 +616,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 asrProgress = 0f,
                 asrError = null,
                 transcriptSource = TranscriptSource.NONE,
+                summaryStatus = SummaryStatus.Idle,
+                summaryText = "",
+                summaryNote = "",
+                summaryError = null,
                 error = null
             )
         }
@@ -605,6 +761,209 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(wordCollectHint = null) }
     }
 
+    /** 通用一句提示：走底部那条浮层，和错误提示同一套，4 秒后自己消。 */
+    fun showHint(text: String) {
+        _ui.update { it.copy(error = text) }
+    }
+
+    // ------------------------------------------------------------------
+    // 生词本页（0.5 第二批：列表 / 搜索筛选 / 复习 / 导出 Anki）
+    // ------------------------------------------------------------------
+
+    /** 读库拼列表：words 一次、word_senses 一次，内存里按词分组。 */
+    fun loadWordBook() {
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sensesByWord = roomStore.allSenses().groupBy { it.word }
+                    roomStore.listWords()
+                        .map { w ->
+                            WordEntry(
+                                word = w.word,
+                                level = w.level,
+                                addedAt = w.addedAt,
+                                reviewCount = w.reviewCount,
+                                mastered = w.mastered,
+                                senses = sensesByWord[w.word].orEmpty()
+                            )
+                        }
+                        // 只有词条没有释义的（历史脏数据）不显示
+                        .filter { it.senses.isNotEmpty() }
+                }.getOrDefault(emptyList())
+            }
+            _ui.update {
+                it.copy(
+                    wordBook = it.wordBook.copy(
+                        loading = false,
+                        entries = entries,
+                        // 复习中如果词被删了，队列跟着收一下，别在卡上显示幽灵词
+                        reviewQueue = it.wordBook.reviewQueue.filter { q -> entries.any { e -> e.word == q.word } }
+                    )
+                )
+            }
+        }
+    }
+
+    fun setWordBookQuery(query: String) {
+        _ui.update { it.copy(wordBook = it.wordBook.copy(query = query)) }
+    }
+
+    fun setWordBookFilter(filter: WordFilter) {
+        _ui.update { it.copy(wordBook = it.wordBook.copy(filter = filter)) }
+    }
+
+    /** 列表里点一下勾：掌握 ⇄ 未掌握（只改状态，不算一次复习）。 */
+    fun toggleWordMasteredFromBook(word: String) {
+        val entry = _ui.value.wordBook.entries.firstOrNull { it.word == word } ?: return
+        val target = !entry.mastered
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { roomStore.setWordMastered(word, target) }
+            _ui.update { st ->
+                st.copy(
+                    wordBook = st.wordBook.copy(
+                        entries = st.wordBook.entries.map {
+                            if (it.word == word) it.copy(mastered = target) else it
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    /** 从生词本彻底删一个词（连同它的全部释义）。 */
+    fun deleteWordFromBook(word: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { roomStore.deleteWord(word) }
+            _ui.update { st ->
+                st.copy(
+                    error = "已删除 $word",
+                    wordBook = st.wordBook.copy(
+                        entries = st.wordBook.entries.filterNot { it.word == word },
+                        reviewQueue = st.wordBook.reviewQueue.filterNot { it.word == word }
+                    )
+                )
+            }
+        }
+    }
+
+    /** 开始复习：只抽「未掌握」的词，洗一遍顺序；没有就提示。 */
+    fun startWordReview() {
+        val pool = _ui.value.wordBook.entries.filter { !it.mastered }
+        if (pool.isEmpty()) {
+            _ui.update { it.copy(error = "没有待复习的词，先去播放页收几个") }
+            return
+        }
+        _ui.update {
+            it.copy(
+                wordBook = it.wordBook.copy(
+                    reviewing = true,
+                    reviewQueue = pool.shuffled(),
+                    reviewIndex = 0,
+                    reviewKnown = 0,
+                    revealed = false,
+                    reviewDone = false
+                )
+            )
+        }
+    }
+
+    /** 复习卡点「显示释义」。 */
+    fun revealWordReview() {
+        _ui.update { it.copy(wordBook = it.wordBook.copy(revealed = true)) }
+    }
+
+    /**
+     * 复习作答：认识 → 标掌握；不认识 → 回到未掌握。
+     * 两个都算复习了一次（reviewCount +1），下次抽卡仍从未掌握里取。
+     */
+    fun answerWordReview(known: Boolean) {
+        val book = _ui.value.wordBook
+        val entry = book.reviewQueue.getOrNull(book.reviewIndex) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                roomStore.setWordMastered(entry.word, known)
+                roomStore.bumpWordReview(entry.word)
+            }
+            _ui.update { st ->
+                val b = st.wordBook
+                val next = b.reviewIndex + 1
+                val done = next >= b.reviewQueue.size
+                st.copy(
+                    wordBook = b.copy(
+                        reviewIndex = next,
+                        reviewKnown = b.reviewKnown + if (known) 1 else 0,
+                        revealed = false,
+                        reviewDone = done,
+                        entries = b.entries.map { e ->
+                            if (e.word == entry.word) {
+                                e.copy(mastered = known, reviewCount = e.reviewCount + 1)
+                            } else e
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    /** 退出复习，回列表（保留词条状态，不重新读库）。 */
+    fun exitWordReview() {
+        _ui.update {
+            it.copy(
+                wordBook = it.wordBook.copy(
+                    reviewing = false,
+                    reviewQueue = emptyList(),
+                    reviewIndex = 0,
+                    reviewKnown = 0,
+                    revealed = false,
+                    reviewDone = false
+                )
+            )
+        }
+    }
+
+    /**
+     * 导出 Anki：Tab 分隔、UTF-8，字段是「词 / 词性+释义 / 音标 / 例句 / 标签」。
+     * 头部两行是 Anki 新导入器的识别标记（分隔符与标签列），老版本 Anki 也只会当成多余行忽略。
+     */
+    fun prepareWordBookExport() {
+        val entries = _ui.value.wordBook.entries
+        if (entries.isEmpty()) {
+            _ui.update { it.copy(error = "生词本是空的，没有可导出的内容") }
+            return
+        }
+        val date = java.time.LocalDate.now().toString().replace("-", "")
+        val text = buildString {
+            append("#separator:tab\n")
+            append("#tags column:5\n")
+            entries.forEach { e ->
+                if (e.senses.isEmpty()) {
+                    append(tsv(e.word)).append('\t')
+                        .append(tsv("")).append('\t')
+                        .append(tsv("")).append('\t')
+                        .append(tsv("")).append('\t')
+                        .append("MoCast\n")
+                } else {
+                    e.senses.forEach { s ->
+                        append(tsv(e.word)).append('\t')
+                            .append(tsv(listOf(s.pos, s.gloss).filter { it.isNotBlank() }.joinToString(" "))).append('\t')
+                            .append(tsv(s.ipa)).append('\t')
+                            .append(tsv(s.example)).append('\t')
+                            .append("MoCast")
+                            .append(if (e.level.isBlank()) "" else " " + e.level.lowercase())
+                            .append('\n')
+                    }
+                }
+            }
+        }
+        _ui.update {
+            it.copy(wordBookExport = WordBookExport(fileName = "mocast-words-$date.txt", text = text))
+        }
+    }
+
+    fun consumeWordBookExport() {
+        _ui.update { it.copy(wordBookExport = null) }
+    }
+
     /**
      * 迷你播放条点开：只切回播放页，不重新绑定、不从头播、不清字幕。
      * （openEpisode 是“换一集”，这里是“回到正在播的那一集”。）
@@ -691,9 +1050,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .apply { if (mimeType != null) setMimeType(mimeType) }
             .setMediaMetadata(metadata)
             .build()
-        c.setMediaItem(item)
+        c.setMediaItem(item, startMs.coerceAtLeast(0L))
         c.prepare()
-        if (startMs > 0) c.seekTo(startMs)
         if (autoplay) c.play()
     }
 
@@ -708,31 +1066,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.transcriptOf(episode) }
                 .onSuccess { result ->
                     val settings = _ui.value.settings
+                    // AI 字幕是一段一条（10~30 秒一坨），读的时候先把被识别窗口切断的半句拼回来，
+                    // 再按句子切，向官方字幕看齐；已经一句一条的原样保留（幂等）。
+                    val groups = if (result.source == TranscriptSource.ASR) {
+                        SubtitleSplitter.resegment(result.cues)
+                    } else {
+                        result.cues.mapIndexed { index, cue ->
+                            SubtitleSplitter.Resegmented(index, 1, listOf(cue))
+                        }
+                    }
+                    val cues = groups.flatMap { it.parts }
                     // AI 字幕可能是上次中断留下的半截：算一下识别到哪，播放页据此提示“没识别完”。
                     val analyzed = if (result.source == TranscriptSource.ASR) {
-                        result.cues.maxOfOrNull { it.endMs } ?: 0L
+                        cues.maxOfOrNull { it.endMs } ?: 0L
                     } else 0L
                     val total = if (result.source == TranscriptSource.ASR) {
                         withContext(Dispatchers.IO) { asrAudioDurationMs(episode) }
                     } else 0L
                     val complete = result.source != TranscriptSource.ASR ||
                         total <= 0L || analyzed >= total - 30_000L
-                    val cached = translationCache.load(episode.id, settings.translationVariant)
-                        ?.takeIf { it.size == result.cues.size && it.any { line -> line.isNotBlank() } }
+                    // 译文缓存：按条数 / 原文两层对齐（见 TranslationAlign），
+                    // 切句规则变过也能尽量复用；v1 旧缓存对不上就不再硬摊，提示重翻。
+                    val cachedLines = translationCache.loadLines(episode.id, settings.translationVariant)
+                    val translated = TranslationAlign.align(cachedLines, cues)
+                    val staleCache = cachedLines?.isNotEmpty() == true && translated.isEmpty() && cues.isNotEmpty()
+                    val translationOk = translated.size == cues.size && translated.any { it.isNotBlank() }
                     _ui.update {
                         it.copy(
-                            cues = result.cues,
+                            cues = cues,
                             transcriptSource = result.source,
                             asrAnalyzedMs = analyzed,
                             asrTotalMs = total,
                             asrComplete = complete,
-                            transcriptStatus = if (result.cues.isEmpty()) TranscriptStatus.Empty else TranscriptStatus.Ready,
-                            translated = cached.orEmpty(),
-                            translationStatus = if (cached != null) TranslationStatus.Ready else TranslationStatus.Idle,
-                            translationDone = cached?.count { line -> line.isNotBlank() } ?: 0,
-                            translationTotal = result.cues.size,
-                            translationEstimate = if (result.cues.isEmpty()) null
-                            else TranslationPricing.estimate(settings, result.cues)
+                            transcriptStatus = if (cues.isEmpty()) TranscriptStatus.Empty else TranscriptStatus.Ready,
+                            translated = if (translationOk) translated else emptyList(),
+                            translationStatus = if (translationOk) TranslationStatus.Ready else TranslationStatus.Idle,
+                            translationDone = if (translationOk) translated.count { line -> line.isNotBlank() } else 0,
+                            translationTotal = cues.size,
+                            translationEstimate = if (cues.isEmpty()) null
+                            else TranslationPricing.estimate(settings, cues),
+                            error = if (staleCache) "这集的译文是旧切分版本、对不上现在的字幕，点「翻译」按新字幕重翻一遍（已翻过的会按原文复用）" else it.error
                         )
                     }
                 }
@@ -761,7 +1134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val settings = _ui.value.settings
         if (!settings.ready) {
-            _ui.update { it.copy(translationStatus = TranslationStatus.NoKey, error = "先在设置里填 API Key") }
+            _ui.update { it.copy(translationStatus = TranslationStatus.NoKey, error = "先在设置里填翻译服务的 Base URL 和模型（Key 可以留空）") }
             return
         }
         // 正在翻译时再点一次 = 停（分段翻译随时可停）
@@ -772,6 +1145,138 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val start = currentCueIndex(cues, _ui.value.positionMs).let { it - WINDOW_LEAD }.coerceAtLeast(0)
         translateSegment(episode, cues, settings, start)
+    }
+
+    // ------------------------------------------------------------------
+    // 本集总结（0.4.7）：字幕 -> 要点 -> 总结；用户的要求只作用在最后一步
+    // ------------------------------------------------------------------
+
+    /** 打开总结面板时调一次：这一集上次的总结直接显示，要求也带回输入框。 */
+    fun loadLastSummary() {
+        val episode = _ui.value.currentEpisode ?: return
+        viewModelScope.launch {
+            val last = withContext(Dispatchers.IO) { summaryCache.loadLast(episode.id) } ?: return@launch
+            if (_ui.value.summaryStatus != SummaryStatus.Running) {
+                _ui.update {
+                    it.copy(
+                        summaryStatus = SummaryStatus.Ready,
+                        summaryText = last.second,
+                        summaryPrompt = last.first,
+                        summaryNote = "",
+                        summaryError = null
+                    )
+                }
+            }
+        }
+    }
+
+    /** 生成总结；prompt 是用户自己写的个性化要求，留空就是常规总结。 */
+    fun summarize(prompt: String) {
+        val state = _ui.value
+        val episode = state.currentEpisode ?: return
+        val cues = state.cues
+        if (cues.isEmpty()) {
+            _ui.update {
+                it.copy(
+                    summaryStatus = SummaryStatus.Error,
+                    summaryError = "这一集还没有字幕，等字幕出来再总结（没有官方字幕可以先生成 AI 字幕）"
+                )
+            }
+            return
+        }
+        val settings = state.settings
+        if (!settings.ready) {
+            _ui.update {
+                it.copy(
+                    summaryStatus = SummaryStatus.Error,
+                    summaryError = "先在设置里填翻译服务的 Base URL 和模型（Key 可以留空）"
+                )
+            }
+            return
+        }
+        val showTitle = state.currentShow?.title.orEmpty().ifBlank { "播客" }
+        val trimmedPrompt = prompt.trim()
+        summaryJob?.cancel()
+        _ui.update {
+            it.copy(
+                summaryStatus = SummaryStatus.Running,
+                summaryText = "",
+                summaryPrompt = trimmedPrompt,
+                summaryNote = "准备中…",
+                summaryError = null
+            )
+        }
+        summaryJob = viewModelScope.launch {
+            try {
+                val cached = withContext(Dispatchers.IO) {
+                    summaryCache.load(episode.id, trimmedPrompt)
+                }
+                if (cached != null) {
+                    _ui.update {
+                        it.copy(summaryStatus = SummaryStatus.Ready, summaryText = cached, summaryNote = "")
+                    }
+                    return@launch
+                }
+                // 字幕按行切段，短集一把合成，长集先分段提要点再合成，避免被模型截断。
+                val full = cues.joinToString("\n") { it.text.trim() }.trim()
+                val chunks = chunkTranscript(full, SUMMARY_CHUNK_CHARS)
+                val material = if (chunks.size <= 1) {
+                    full
+                } else {
+                    _ui.update { it.copy(summaryNote = "并行整理 ${chunks.size} 段要点…") }
+                    // 几段同时发（最多 3 路），比一段一段排队快一倍多。
+                    val notes = coroutineScope {
+                        val gate = Semaphore(3)
+                        chunks.mapIndexed { index, chunk ->
+                            async {
+                                gate.withPermit {
+                                    summaryClient.notes(settings, chunk, index + 1, chunks.size)
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    notes.joinToString("\n\n")
+                }
+                _ui.update { it.copy(summaryNote = "合成整集总结…") }
+                val text = summaryClient.final(
+                    settings = settings,
+                    showTitle = showTitle,
+                    episodeTitle = episode.title,
+                    material = material,
+                    userPrompt = trimmedPrompt
+                )
+                withContext(Dispatchers.IO) { summaryCache.save(episode.id, trimmedPrompt, text) }
+                _ui.update {
+                    it.copy(summaryStatus = SummaryStatus.Ready, summaryText = text, summaryNote = "")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(
+                        summaryStatus = SummaryStatus.Error,
+                        summaryNote = "",
+                        summaryError = friendly(e)
+                    )
+                }
+            }
+        }
+    }
+
+    /** 按行把字幕切成不超过 size 字的段，尽量不把一句话拆两半。 */
+    private fun chunkTranscript(text: String, size: Int): List<String> {
+        if (text.length <= size) return listOf(text)
+        val chunks = ArrayList<String>()
+        val sb = StringBuilder()
+        text.lineSequence().forEach { line ->
+            if (sb.isNotEmpty() && sb.length + line.length + 1 > size) {
+                chunks.add(sb.toString())
+                sb.clear()
+            }
+            sb.append(line).append('\n')
+        }
+        if (sb.isNotBlank()) chunks.add(sb.toString())
+        return chunks
     }
 
     /**
@@ -792,8 +1297,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             val result: MutableList<String> = MutableList(cues.size) { "" }
-            translationCache.load(episode.id, settings.translationVariant)
-                ?.takeIf { it.size == cues.size }
+            TranslationAlign.align(translationCache.loadLines(episode.id, settings.translationVariant), cues)
+                .takeIf { it.size == cues.size }
                 ?.forEachIndexed { i, line -> result[i] = line }
 
             val pending = (from until end).filter { result[it].isBlank() }
@@ -808,8 +1313,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         chunk.map { cues[it].text },
                         chunk.first() + 1
                     )
+                    // 模型偶尔把相邻两条短句合并成一条、末尾留空，整批会前移一位（中文串到别的句子上）。
+                    // 译文模式下条数不对或有空位，就把这 12 条单独逐条重发一遍校准；生词模式带序号，不会错位。
+                    val calibrated = if (
+                        settings.translationMode != TranslationMode.KEYWORD &&
+                        (translated.size != chunk.size || translated.any { it.isBlank() })
+                    ) {
+                        chunk.map { index ->
+                            runCatching {
+                                translator.translate(settings, listOf(cues[index].text), index + 1)
+                                    .firstOrNull().orEmpty()
+                            }.getOrDefault("")
+                        }
+                    } else {
+                        translated
+                    }
                     chunk.forEachIndexed { offset, index ->
-                        val raw = translated.getOrElse(offset) { "" }
+                        val raw = calibrated.getOrElse(offset) { "" }
                         result[index] = if (settings.translationMode == TranslationMode.KEYWORD) {
                             keepWordsInCue(cues[index].text, raw)
                         } else raw
@@ -817,10 +1337,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     var segmentDone = 0
                     for (i in from until end) if (result[i].isNotBlank()) segmentDone++
                     _ui.update { it.copy(translated = result.toList(), translationDone = segmentDone) }
-                    translationCache.save(episode.id, settings.translationVariant, result)
+                    translationCache.save(
+                        episode.id,
+                        settings.translationVariant,
+                        cues.map { it.text },
+                        result.toList()
+                    )
                     delay(REQUEST_GAP_MS)
                 } catch (e: CancellationException) {
-                    translationCache.save(episode.id, settings.translationVariant, result)
+                    translationCache.save(
+                        episode.id,
+                        settings.translationVariant,
+                        cues.map { it.text },
+                        result.toList()
+                    )
                     throw e
                 } catch (e: Exception) {
                     firstError = firstError ?: friendly(e)
@@ -895,8 +1425,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTranslationMode(mode: TranslationMode) {
-        val updated = _ui.value.settings.copy(translationMode = mode)
-        applyTranslationSettings(updated)
+        val current = _ui.value.settings
+        // 生词永远贴着原句看：从「译文 → 仅译文」切过来时，把仅译文纠正成双语。
+        val display = if (mode == TranslationMode.KEYWORD &&
+            current.displayMode == DisplayMode.TRANSLATED
+        ) DisplayMode.BILINGUAL else current.displayMode
+        applyTranslationSettings(current.copy(translationMode = mode, displayMode = display))
+    }
+
+    /** 播放页切「译文 / 生词」：切完这一集在新口径下还没译文，就从当前句续上，省掉再点一次「翻译」。 */
+    fun setPlayerTranslationMode(mode: TranslationMode) {
+        if (_ui.value.settings.translationMode == mode) return
+        setTranslationMode(mode)
+        val state = _ui.value
+        if (state.cues.isEmpty() || !state.settings.ready) return
+        if (state.translationStatus == TranslationStatus.Loading) return
+        if (state.translated.any { it.isNotBlank() }) return
+        translateCurrent()
     }
 
     fun setKeywordLevel(level: KeywordLevel) {
@@ -918,8 +1463,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val episode = _ui.value.currentEpisode
         val cues = _ui.value.cues
         val cached = if (episode != null) {
-            translationCache.load(episode.id, settings.translationVariant)
-                ?.takeIf { it.size == cues.size }
+            TranslationAlign.align(translationCache.loadLines(episode.id, settings.translationVariant), cues)
+                .takeIf { it.size == cues.size && it.any { line -> line.isNotBlank() } }
         } else null
         _ui.update {
             it.copy(
@@ -1406,12 +1951,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(screen = Screen.Settings) }
             // 推荐页是从设置进的，返回也回设置。
             Screen.Recommended -> _ui.update { it.copy(screen = Screen.Settings) }
+            // 统计页同样从设置进，返回回设置。
+            Screen.Stats -> _ui.update { it.copy(screen = Screen.Settings) }
+            Screen.WordBook -> _ui.update {
+                it.copy(
+                    screen = Screen.Settings,
+                    wordBook = it.wordBook.copy(
+                        reviewing = false, reviewQueue = emptyList(), reviewIndex = 0,
+                        revealed = false, reviewDone = false
+                    )
+                )
+            }
             Screen.Settings -> _ui.update { it.copy(screen = Screen.Home) }
             Screen.Home -> Unit
         }
     }
 
     fun consumeError() = _ui.update { it.copy(error = null) }
+
+    /** 抓当前位置后丢到 IO 写库：轮询/换集这种高频场合别在主线程等 Room。 */
+    private fun saveProgressAsync() {
+        val episode = _ui.value.currentEpisode ?: return
+        val c = controller ?: return
+        if (c.currentMediaItem?.mediaId != episode.id) return
+        val pos = c.currentPosition
+        viewModelScope.launch(Dispatchers.IO) { runCatching { repo.saveProgress(episode.id, pos) } }
+    }
 
     private fun saveCurrentProgress() {
         val episode = _ui.value.currentEpisode ?: return
@@ -1466,6 +2031,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val REQUEST_GAP_MS = 300L
         /** 进度到这个百分比即算已听（0.4.0 补项）。 */
         private const val PLAYED_THRESHOLD_PERCENT = 95L
+        /** 总结分段：每段最多多少字符，太长就分段提要点再合成。 */
+        private const val SUMMARY_CHUNK_CHARS = 6_000
     }
 }
 
@@ -1479,3 +2046,7 @@ private suspend fun <T> ListenableFuture<T>.await(): T = suspendCancellableCorou
     }, MoreExecutors.directExecutor())
     cont.invokeOnCancellation { cancel(true) }
 }
+
+/** TSV 单元格兜底：把 Tab / 换行 / 连续空白压成单个空格，别把 Anki 的列切坏。 */
+private fun tsv(value: String): String =
+    value.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').replace(Regex(" {2,}"), " ").trim()

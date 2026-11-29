@@ -22,8 +22,8 @@ android {
         applicationId = "app.mocast"
         minSdk = 26
         targetSdk = 35
-        versionCode = 406
-        versionName = "0.4.6"
+        versionCode = 409
+        versionName = "0.4.9"
         ndk {
             // 只留 arm64-v8a：Sherpa-ONNX AAR 的 .so 体积最大，x86_64/armv7a 会让 APK 胖几十 MB。
             // 影响：x86_64 模拟器装不上（启动即崩，缺 .so）；开发调试用 arm64 模拟器镜像或真机。

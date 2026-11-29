@@ -8,6 +8,22 @@
 
 当前版本 0.4.0，数据层与云端能力已经补齐。0.5.0 起往 AI 精读走，路线写在下面。
 
+## 界面
+
+实机截图（小米 14，暗色主题，原始截图缩放到 720px 宽）：
+
+| 首页：订阅列表与未听数 | 节目详情：单集与字幕标记 | 播放页：双语字幕 |
+| --- | --- | --- |
+| <img src="assets/screenshots/01-home.png" width="240"> | <img src="assets/screenshots/02-show.png" width="240"> | <img src="assets/screenshots/03-bilingual.png" width="240"> |
+
+| 设置：我的收听 / 订阅 / 翻译与字幕 | 翻译服务：一键切服务商 | 收听统计：时长、连续天数、生词 |
+| --- | --- | --- |
+| <img src="assets/screenshots/04-settings.png" width="240"> | <img src="assets/screenshots/05-provider.png" width="240"> | <img src="assets/screenshots/06-stats.png" width="240"> |
+
+| 本机 ASR：没有官方字幕也能补一条，音频不出本机 |
+| --- |
+| <img src="assets/screenshots/07-asr.png" width="240"> |
+
 ## 构建
 
 需要 JDK 17、Android SDK 35。
@@ -54,7 +70,7 @@ sdk.dir=D:\\Android\\Sdk
 | YouTube 视频 | NewPipe Extractor v0.27.1（JitPack），合并流 ≤720p 优先 |
 | 本机 ASR | Sherpa-ONNX 1.13.8（AAR 手动放 app/libs/，见该目录 README）+ Whisper base/tiny/small 按需下载 |
 | 模型解压 | commons-compress 1.26.2（解 tar.bz2 模型包） |
-| 翻译   | OpenAI 兼容 Chat Completions，常规 12 条 / 关键词档 20 条一批 |
+| 翻译   | OpenAI 兼容 Chat Completions，整句 12 条 / 生词 10 条一批，45 条一段按播放续段 |
 
 > 注：Sherpa-ONNX 1.13.8 的 AAR 不在 Maven Central，须手动下载到 `app/libs/`（见 `app/libs/README.md`，先核对 Releases 页附件名与 SHA-256）；ASR 模型三个档位的 SHA-256 快照值见 `app/src/main/java/app/mocast/asr/AsrModelManager.kt`，首次跑通前须到 `https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models` 核对，滚动更新后值会变。
 
@@ -112,13 +128,16 @@ FeedRepository
 - YouTube 视频播放：YouTube 频道 / 播放列表的单集可直接播视频流（NewPipe Extractor 解析），无直接音频的单集不再只报“没有直接音频”
 - 下载与仅 Wi-Fi：单集可下载到本机离线听，默认仅 Wi-Fi 下下载，可在设置里改；下载走 WorkManager 或前台 Service（以后台任务为准，见技术栈注）
 - 代理：设置里可配 HTTP(S) 代理，订阅抓取、翻译、下载共用同一代理配置
-- 本机 ASR 补字幕：没有官方字幕的单集，可在本机用 Sherpa-ONNX 离线识别补一条字幕，音频不出本机
+- 本机 ASR 补字幕：没有官方字幕的单集，可在本机用 Sherpa-ONNX 离线识别补一条字幕，音频不出本机；识别结果按句子切分（一句一条、超长句在逗号处再切），被识别窗口切断的半句会先拼回来，形态对齐官方字幕
+- 生词本：播放页词片点一下就能收词（也有「收藏本集生词」一键收），设置里进生词本可以搜索、按待复习/已掌握筛选、勾掌握、删词、抽卡复习，还能导出 Tab 分隔的 .txt 给 Anki
 - 迷你播放器 + 播放队列：首页与节目页底部常驻播放条，点开回播放页；单集可“稍后听”进队列，队列存在本机、播完先播队列
 - 已听状态 + 自动刷新：进度到 95% 或播完自动标已听，可手动切换；首页节目卡显示未听数，节目页可只看未听；每 6 小时后台自动刷新全部订阅（默认仅 Wi-Fi）
 - 睡眠定时 + 倍速记忆：15/30/45/60 分钟倒计时或播完本集停，到点自动暂停；倍速扩到 0.75–2.5 共 7 档，选中档下次打开沿用
 - OPML 导入 / 导出：设置页可导入 .opml/.xml（已订阅的跳过，导完报成功/跳过/失败数），也可把现有订阅导出成标准 OPML 2.0 文件
 - 推荐订阅：首页无订阅时显示 7 档推荐（英语学习 3 档 + 科技访谈 4 档，RSS 均在 2026-11-18 核实过），不自动订阅，点一个订阅一个
 - 翻译连接测试 + 费用预估：翻译设置页可点“测试连接”（只发一句 Hello 试探）；播放页翻译前显示整集 token 与费用预估（内置单价表为 2026-11-18 快照，仅供参考，未知模型可在设置里填每 1k token 单价）
+- Key 可留空：只校验 Base URL 和模型，Key 为空时不发 Authorization，本地 Ollama、llama.cpp、B 站 Index 这类免鉴权接口可以直接用（B 站 Index 仍是一键预设）
+- 译文缓存跨切句版本复用：每行同时存原文和译文，切句规则改过也能按原文重新对上，不再因为条数变了就整集只剩英文；模型把相邻短句合并导致整批译文前移时，会自动把这批逐条重发校准
 
 ## 路线
 

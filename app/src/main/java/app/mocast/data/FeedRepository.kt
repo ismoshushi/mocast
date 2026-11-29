@@ -10,7 +10,12 @@ import app.mocast.net.TranscriptParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-class FeedRepository(private val store: RoomStore, private val asrStore: AsrTranscriptStore? = null) {
+class FeedRepository(
+    private val store: RoomStore,
+    private val asrStore: AsrTranscriptStore? = null,
+    /** 官方字幕解析缓存（0.4.7）：命中就直接返回，不再每次重拉重解析。 */
+    private val transcriptCache: TranscriptCache? = null
+) {
 
     suspend fun subscribe(input: String): Show = withContext(Dispatchers.IO) {
         val resolved = FeedResolver.resolve(input)
@@ -52,12 +57,19 @@ class FeedRepository(private val store: RoomStore, private val asrStore: AsrTran
     data class TranscriptResult(val cues: List<Cue>, val source: TranscriptSource)
 
     suspend fun transcriptOf(episode: Episode): TranscriptResult = withContext(Dispatchers.IO) {
-        // 1. 官方字幕优先。
+        // 1. 官方字幕优先；先看本地缓存，命中秒出，不再拉网络。
         if (episode.transcriptUrl.isNotBlank()) {
+            val cached = transcriptCache?.load(episode.id, episode.transcriptUrl)
+            if (!cached.isNullOrEmpty()) {
+                return@withContext TranscriptResult(cached, TranscriptSource.OFFICIAL)
+            }
             val cues = runCatching {
                 TranscriptParser.parse(Http.get(episode.transcriptUrl))
             }.getOrDefault(emptyList())
-            if (cues.isNotEmpty()) return@withContext TranscriptResult(cues, TranscriptSource.OFFICIAL)
+            if (cues.isNotEmpty()) {
+                transcriptCache?.save(episode.id, episode.transcriptUrl, cues)
+                return@withContext TranscriptResult(cues, TranscriptSource.OFFICIAL)
+            }
             // 官方拉取失败或解析为空：不要直接报错，往下看本地 ASR 缓存。
         }
         // 2. 没有官方字幕（或官方为空）时读 Room ASR 缓存。
@@ -78,6 +90,17 @@ class FeedRepository(private val store: RoomStore, private val asrStore: AsrTran
     fun progressOf(episodeId: String): Long = store.progressOf(episodeId)
 
     fun saveProgress(episodeId: String, positionMs: Long) = store.saveProgress(episodeId, positionMs)
+
+    // 收听统计（0.4.x）：按天累加 / 按天读 / 累计，全部落 Room，不联网。
+    fun addListenSeconds(delta: Long) = store.addListenSeconds(delta)
+    fun listenDaily(days: Int) = store.listenDaily(days)
+    fun listenTotalSeconds(): Long = store.listenTotalSeconds()
+
+    fun countPlayed(): Int = store.countPlayed()
+
+    fun countUnplayed(): Int = (store.countEpisodes() - store.countPlayed()).coerceAtLeast(0)
+
+    fun wordCount(): Int = store.wordCount()
 
     /** 标已听/未听（0.4.0 补项）：直接写 Room，不经过 RSS。 */
     fun markPlayed(episodeId: String, played: Boolean) = store.setPlayed(episodeId, played)

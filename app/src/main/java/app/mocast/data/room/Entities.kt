@@ -243,3 +243,19 @@ data class WordSenseEntity(
     val startMs: Long,
     val createdAt: Long
 )
+
+// ---------------------------------------------------------------------------
+// 收听统计（DB v4 新增表）
+// ---------------------------------------------------------------------------
+
+/**
+ * 每天的实际收听秒数（本地时区的自然日，date 形如 "2026-11-26"）。
+ * - 只记"播放器真的在播"的时间，1.5 倍速也按真实时间算，不折算成节目时长。
+ * - 由 PlaybackService 每 10 秒累加一次，暂停/切集补零头；进程被杀前最多丢 10 秒。
+ * - 老数据无法倒推，统计从升级到 v4 那天开始。
+ */
+@Entity(tableName = "listen_daily")
+data class ListenDailyEntity(
+    @PrimaryKey val date: String,
+    val seconds: Long
+)

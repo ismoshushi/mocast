@@ -348,6 +348,9 @@ class RoomStore : AsrTranscriptStore {
 
     fun listWords(): List<WordEntity> = io { db.wordDao().getAllWords() }
 
+    /** 生词本整表：一次取全部释义，UI 侧按词分组，避免逐词查询。 */
+    fun allSenses(): List<WordSenseEntity> = io { db.wordDao().getAllSenses() }
+
     fun sensesOf(word: String): List<WordSenseEntity> = io {
         db.wordDao().getSenses(word.trim().lowercase())
     }
@@ -382,6 +385,39 @@ class RoomStore : AsrTranscriptStore {
             if (db.wordDao().countSenses(key) == 0) db.wordDao().deleteWord(key)
         }
     }
+
+    // ------------------------------------------------------------------
+    // 收听统计（DB v4）
+    // ------------------------------------------------------------------
+
+    /**
+     * 把一段真实播放时长记到"今天"（本地时区自然日）。
+     * 由 PlaybackService 每 10 秒调一次；delta 单位秒，<=0 直接丢弃。
+     */
+    fun addListenSeconds(delta: Long) {
+        if (delta <= 0) return
+        val date = java.time.LocalDate.now().toString()
+        io { db.listenDao().addSeconds(date, delta) }
+    }
+
+    /** 最近 [days] 天（含今天）的每日收听秒数，按日期升序；缺的日期由调用方补 0。 */
+    fun listenDaily(days: Int): List<ListenDailyEntity> {
+        val from = java.time.LocalDate.now().minusDays((days - 1).toLong()).toString()
+        return io {
+            db.listenDao().getAll().filter { it.date >= from }.sortedBy { it.date }
+        }
+    }
+
+    /** 累计收听秒数（跨全部历史）。 */
+    fun listenTotalSeconds(): Long = io { db.listenDao().totalSeconds() }
+
+    /** 已听集数 / 内库总集数（统计页两格指标）。 */
+    fun countPlayed(): Int = io { db.episodeDao().countPlayed() }
+
+    fun countEpisodes(): Int = io { db.episodeDao().count() }
+
+    /** 生词本单词数（去重后的词条数，不是释义条数）。 */
+    fun wordCount(): Int = io { db.wordDao().count() }
 
     // ------------------------------------------------------------------
     // 内部

@@ -88,7 +88,7 @@ object TranslationPricing {
                 inputTokens, outputTokens, total,
                 costUsd = null,
                 model = settings.model,
-                priceNote = "单价未知：在翻译设置里填每 1k token 单价，即可算出预估费用",
+                priceNote = "单价未知：这个模型不在内置价格表里，只能估 token 数",
                 unknownPrice = true
             )
         }

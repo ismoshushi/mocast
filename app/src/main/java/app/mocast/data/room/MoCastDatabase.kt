@@ -36,9 +36,10 @@ import kotlinx.coroutines.runBlocking
         AsrTranscriptEntity::class,
         QueueItemEntity::class,
         WordEntity::class,
-        WordSenseEntity::class
+        WordSenseEntity::class,
+        ListenDailyEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class MoCastDatabase : RoomDatabase() {
@@ -50,6 +51,7 @@ abstract class MoCastDatabase : RoomDatabase() {
     abstract fun asrTranscriptDao(): AsrTranscriptDao
     abstract fun queueDao(): QueueDao
     abstract fun wordDao(): WordDao
+    abstract fun listenDao(): ListenDao
 
     companion object {
         const val DATABASE_NAME = "mocast.db"
@@ -72,7 +74,7 @@ abstract class MoCastDatabase : RoomDatabase() {
                 context,
                 MoCastDatabase::class.java,
                 DATABASE_NAME
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
             if (!migrationAttempted) {
                 migrationAttempted = true
                 // 同步等迁移完成再返回：保证首个 RoomStore 读到的是迁移后数据。
@@ -137,5 +139,20 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_word_senses_word` ON `word_senses` (`word`)")
         db.execSQL("CREATE INDEX IF NOT EXISTS `index_word_senses_episodeId` ON `word_senses` (`episodeId`)")
+    }
+}
+
+/**
+ * v3 → v4（收听统计）：只建一张新表，不动旧表、不删数据。
+ * - listen_daily：按本地自然日累加收听秒数，主键 date。
+ * - 老数据无法倒推：升级前的播放记录不补，统计从这天开始。
+ */
+val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `listen_daily` (" +
+                "`date` TEXT NOT NULL, `seconds` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`date`))"
+        )
     }
 }

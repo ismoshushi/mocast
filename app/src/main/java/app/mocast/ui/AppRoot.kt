@@ -1,5 +1,7 @@
 package app.mocast.ui
 
+import android.content.ClipData
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,8 +22,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.io.File
 import kotlinx.coroutines.delay
 
 @Composable
@@ -42,6 +47,29 @@ fun AppRoot(vm: AppViewModel) {
         if (state.opmlExportText != null) {
             exportOpmlLauncher.launch("mocast-subscriptions.opml")
         }
+    }
+
+    // 生词本导出：把 TSV 写到 files/share/，再走系统分享（Anki / 任意能收文件的 App）。
+    // 同时塞一份纯文本进 extra，微信、邮件这类只认文字的接收方也能落地。
+    val context = LocalContext.current
+    LaunchedEffect(state.wordBookExport) {
+        val export = state.wordBookExport ?: return@LaunchedEffect
+        runCatching {
+            val dir = File(context.filesDir, "share").apply { mkdirs() }
+            val file = File(dir, export.fileName)
+            file.writeText(export.text, Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TEXT, export.text)
+                putExtra(Intent.EXTRA_SUBJECT, "MoCast 生词本 ${export.fileName}")
+                clipData = ClipData.newRawUri("MoCast 生词本", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(send, "导出到 Anki 或其他应用"))
+        }
+        vm.consumeWordBookExport()
     }
 
     MoCastTheme(state.settings.themeMode) {
@@ -78,7 +106,10 @@ fun AppRoot(vm: AppViewModel) {
                     onExportOpml = vm::prepareOpmlExport,
                     opmlImportSummary = state.opmlImportSummary,
                     onDismissOpmlSummary = vm::dismissOpmlSummary,
-                    onOpenRecommended = vm::openRecommended
+                    onKeywordLevel = vm::setKeywordLevel,
+                    onOpenRecommended = vm::openRecommended,
+                    onOpenStats = vm::openStats,
+                    onOpenWordBook = vm::openWordBook
                 )
 
                 Screen.Recommended -> RecommendedScreen(
@@ -87,13 +118,30 @@ fun AppRoot(vm: AppViewModel) {
                     onSubscribe = vm::subscribeRecommended
                 )
 
+                Screen.Stats -> StatsScreen(
+                    stats = state.stats,
+                    onBack = vm::back
+                )
+
+                Screen.WordBook -> WordBookScreen(
+                    state = state,
+                    onBack = vm::back,
+                    onQuery = vm::setWordBookQuery,
+                    onFilter = vm::setWordBookFilter,
+                    onToggleMastered = vm::toggleWordMasteredFromBook,
+                    onDelete = vm::deleteWordFromBook,
+                    onStartReview = vm::startWordReview,
+                    onReveal = vm::revealWordReview,
+                    onAnswer = vm::answerWordReview,
+                    onExitReview = vm::exitWordReview,
+                    onExport = vm::prepareWordBookExport,
+                    onHint = vm::showHint
+                )
+
                 Screen.Translation -> TranslationScreen(
                     settings = state.settings,
                     onBack = vm::back,
                     onSave = vm::saveSettings,
-                    onMode = vm::setTranslationMode,
-                    onLevel = vm::setKeywordLevel,
-                    onAutoExtend = vm::setAutoExtend,
                     onTestConnection = vm::testConnection,
                     testRunning = state.testRunning,
                     testResult = state.testResult,
@@ -151,6 +199,9 @@ fun AppRoot(vm: AppViewModel) {
                         vm.toggleCollectedWord(word, pos, ipa, gloss, cueIndex)
                     },
                     onCollectAllWords = vm::collectAllWordsInEpisode,
+                    onTranslationMode = vm::setPlayerTranslationMode,
+                    onLoadSummary = vm::loadLastSummary,
+                    onSummarize = vm::summarize,
                     onDismissWordHint = vm::clearWordCollectHint
                 )
             }

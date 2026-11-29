@@ -130,7 +130,12 @@ data class Settings(
     val audioLangA: String = "en",
     val audioLangB: String = "zh"
 ) {
-    val ready: Boolean get() = apiKey.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank()
+    /**
+     * 翻译/总结能不能开跑：只要求地址和模型。
+     * Key 允许为空——Ollama、llama.cpp、以及不校验鉴权的中转站都靠 Base URL 直连，
+     * 硬要 Key 反而会把这类用法挡在门外。
+     */
+    val ready: Boolean get() = baseUrl.isNotBlank() && model.isNotBlank()
 
     /** 缓存/请求用的变体标识：不同模式与难度互不覆盖 */
     val translationVariant: String

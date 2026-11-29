@@ -3,6 +3,7 @@ package app.mocast.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -10,6 +11,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import app.mocast.data.ThemeMode
@@ -68,10 +70,21 @@ fun MoCastTheme(mode: ThemeMode = ThemeMode.SYSTEM, content: @Composable () -> U
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
+    val scheme = if (dark) Dark else Light
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
             val window = view.context.findActivity()?.window ?: return@SideEffect
+            // 关键：光改图标明暗不改底色，在某些 ROM（如 Lineage 14）上会变成
+            // 白底 + 白图标，状态栏直接看不见。把两条系统栏染成页面底色，再定图标明暗。
+            @Suppress("DEPRECATION")
+            window.statusBarColor = scheme.background.toArgb()
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = scheme.background.toArgb()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // 关掉系统给导航栏加的浅色蒙层，否则黑底会被垫成灰白
+                window.isNavigationBarContrastEnforced = false
+            }
             WindowCompat.getInsetsController(window, view).apply {
                 isAppearanceLightStatusBars = !dark
                 isAppearanceLightNavigationBars = !dark
@@ -79,7 +92,7 @@ fun MoCastTheme(mode: ThemeMode = ThemeMode.SYSTEM, content: @Composable () -> U
         }
     }
     MaterialTheme(
-        colorScheme = if (dark) Dark else Light,
+        colorScheme = scheme,
         content = content
     )
 }

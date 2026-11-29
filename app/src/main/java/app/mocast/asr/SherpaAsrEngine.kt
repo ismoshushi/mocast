@@ -1,9 +1,12 @@
 package app.mocast.asr
 
+import app.mocast.BuildConfig
 import app.mocast.data.Cue
+import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizerResult
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeechSegment
@@ -56,8 +59,8 @@ class SherpaAsrEngine(
         private const val VAD_WINDOW = 512
         /** 合并段下限 10 秒：太短则 Whisper 上下文不够，错字多。 */
         private const val MIN_SEGMENT_MS = 10_000L
-        /** 合并段上限 30 秒：Whisper 单次解码超过 30 秒会截断/变慢。 */
-        private const val MAX_SEGMENT_MS = 30_000L
+        /** 合并段上限 18 秒：段越短，切句后摊出来的时间越准（Whisper 单次解码不建议超过 30 秒）。 */
+        private const val MAX_SEGMENT_MS = 18_000L
         /** 两段语音之间停顿超过 1.5 秒就断开，不硬拼成一段。 */
         private const val MAX_GAP_MS = 1_500L
         /** 语言探测只看前 30 秒音频，超时还没探到就默认中文。 */
@@ -100,11 +103,20 @@ class SherpaAsrEngine(
                     probeDone = true
                 }
                 val lang = lockedLanguage ?: "zh"
-                val text = decodeSegment(seg.samples, lang)
-                val cue = Cue(seg.startMs, seg.endMs, text.trim())
-                if (!filterState.shouldDrop(cue)) {
-                    cues.add(cue)
-                    onSegment(cue)
+                val decoded = decodeSegment(seg, lang)
+                val whole = Cue(seg.startMs, seg.endMs, decoded.text.trim())
+                if (!filterState.shouldDrop(whole)) {
+                    // 一段解出来的是一整段话，这里按句子切开再上屏：
+                    // 一句一条，跟官方字幕一样，不要几十秒一坨。
+                    val pieces = if (decoded.words.isEmpty()) {
+                        SubtitleSplitter.splitText(decoded.text, seg.startMs, seg.endMs)
+                    } else {
+                        SubtitleSplitter.group(decoded.words, seg.startMs, seg.endMs)
+                    }.ifEmpty { listOf(whole) }
+                    for (piece in pieces) {
+                        cues.add(piece)
+                        onSegment(piece)
+                    }
                 }
                 onProgress(seg.endMs, totalMs)
             }
@@ -165,7 +177,10 @@ class SherpaAsrEngine(
             encoder = modelFiles.encoder.absolutePath,
             decoder = modelFiles.decoder.absolutePath,
             language = language,
-            task = "transcribe"
+            task = "transcribe",
+            // 打开词级时间戳，切句子用；模型不支持时 result.timestamps 会全 0，
+            // wordsFrom 里会判为无效并退回按字数摊时间。
+            enableTokenTimestamps = true
         )
         val modelConfig = OfflineModelConfig(
             whisper = whisper,
@@ -193,16 +208,79 @@ class SherpaAsrEngine(
         recognizer = createRecognizer(language)
     }
 
-    private fun decodeSegment(samples: FloatArray, language: String): String {
+    /** 解一段：正文 + 带时间的词（拿不到词级时间戳时 words 为空）。 */
+    private data class Decoded(val text: String, val words: List<SubtitleSplitter.Word>)
+
+    private fun decodeSegment(segment: MergedSegment, language: String): Decoded {
         val rec = recognizerFor(language)
         val stream = rec.createStream()
-        try {
-            stream.acceptWaveform(samples, SAMPLE_RATE)
+        val result: OfflineRecognizerResult = try {
+            stream.acceptWaveform(segment.samples, SAMPLE_RATE)
             rec.decode(stream)
-            return rec.getResult(stream).text
+            rec.getResult(stream)
         } finally {
             runCatching { stream.release() }
         }
+        return Decoded(result.text, wordsFrom(result, segment))
+    }
+
+    /**
+     * Whisper token → 带绝对时间的词。
+     *
+     * sherpa 的 timestamps 是相对本段音频的秒数（本段是 VAD 段拼接后的连续音频，
+     * 中间停顿已被去掉），所以这里用 [sampleToMs] 把“拼接时间”换回整集时间。
+     * 时间戳无效（全 0、倒退、超出段长）就返回空列表，让上层按字数摊时间。
+     */
+    private fun wordsFrom(result: OfflineRecognizerResult, segment: MergedSegment): List<SubtitleSplitter.Word> {
+        val tokens = result.tokens
+        val stamps = result.timestamps
+        val durations = result.durations
+        if (tokens.isEmpty() || stamps == null || stamps.size != tokens.size) {
+            if (BuildConfig.DEBUG) Log.d("MoCastAsr", "token/时间戳缺失：tokens=${tokens.size} stamps=${stamps?.size}")
+            return emptyList()
+        }
+        val segSeconds = segment.samples.size.toFloat() / SAMPLE_RATE
+        var prev = -1f
+        for (s in stamps) {
+            if (s.isNaN() || s < prev - 0.05f || s < -1f || s > segSeconds + 2f) {
+                if (BuildConfig.DEBUG) Log.d("MoCastAsr", "timestamp 越界/倒退，退回按字数摊：$s seg=${segSeconds}s")
+                return emptyList()
+            }
+            prev = s
+        }
+        if (stamps.isEmpty() || stamps.last() <= 0.05f) {
+            if (BuildConfig.DEBUG) Log.d("MoCastAsr", "没有词级时间戳，退回按字数摊")
+            return emptyList()
+        }
+
+        val words = ArrayList<SubtitleSplitter.Word>(tokens.size)
+        var lastStart = segment.startMs
+        for (i in tokens.indices) {
+            val raw = tokens[i]
+            if (raw.startsWith("<|")) continue
+            val text = raw.replace('\u2581', ' ')
+            if (text.isBlank()) continue
+            val startMs = segment.toAbsolute((stamps[i] * 1000).toLong()).coerceAtLeast(lastStart)
+            lastStart = startMs
+            val durSec = durations?.getOrElse(i) { 0f } ?: 0f
+            val endMs = if (durSec > 0.02f) {
+                segment.toAbsolute(((stamps[i] + durSec) * 1000).toLong()).coerceAtLeast(startMs)
+            } else {
+                startMs
+            }
+            words.add(SubtitleSplitter.Word(text, startMs, endMs))
+        }
+        if (words.isEmpty()) return emptyList()
+
+        // 词拼回来的字数和正文差太多，说明 token 不可靠，宁可退回按字数摊。
+        val joined = words.joinToString("") { it.text }.replace(Regex("\\s+"), " ").trim()
+        val a = SubtitleSplitter.visibleLen(joined)
+        val b = SubtitleSplitter.visibleLen(result.text)
+        if (b > 0 && kotlin.math.abs(a - b) > maxOf(6, b / 8)) {
+            if (BuildConfig.DEBUG) Log.d("MoCastAsr", "token 文本对不上正文（$a vs $b），退回按字数摊")
+            return emptyList()
+        }
+        return words
     }
 
     /**
@@ -273,7 +351,12 @@ class SherpaAsrEngine(
     private data class MergedSegment(
         val samples: FloatArray,
         val startMs: Long,
-        val endMs: Long
+        val endMs: Long,
+        /**
+         * 拼接音频里的时间 → 整集时间。拼段时中间停顿被丢掉了，
+         * Whisper 的词级时间戳是按拼接后的连续音频算的，必须用它换回来。
+         */
+        val toAbsolute: (Long) -> Long
     )
 
     /**
@@ -312,15 +395,29 @@ class SherpaAsrEngine(
             val total = parts.sumOf { it.samples.size }
             val merged = FloatArray(total)
             var offset = 0
-            for (part in parts) {
+            val absStartMs = LongArray(parts.size)
+            val concatStartMs = LongArray(parts.size)
+            for ((i, part) in parts.withIndex()) {
                 val s = part.samples
+                absStartMs[i] = part.start.toLong() * 1000 / SAMPLE_RATE
+                concatStartMs[i] = offset.toLong() * 1000 / SAMPLE_RATE
                 s.copyInto(merged, offset)
                 offset += s.size
             }
+            val start = startSample * 1000 / SAMPLE_RATE
+            val end = endSample * 1000 / SAMPLE_RATE
+            // 拼接时间 → 整集时间：找到该时间落在哪一段里，加上那一段的绝对起点。
+            val mapTime: (Long) -> Long = { t ->
+                var idx = 0
+                while (idx + 1 < parts.size && concatStartMs[idx + 1] <= t) idx++
+                val abs = absStartMs[idx] + (t - concatStartMs[idx])
+                abs.coerceIn(start, end)
+            }
             val out = MergedSegment(
                 samples = merged,
-                startMs = startSample * 1000 / SAMPLE_RATE,
-                endMs = endSample * 1000 / SAMPLE_RATE
+                startMs = start,
+                endMs = end,
+                toAbsolute = mapTime
             )
             parts.clear()
             gapBreak = false
