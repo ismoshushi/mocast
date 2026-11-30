@@ -41,7 +41,11 @@ app/libs/*.aar
 /promo-video-27/
 /shots/
 /wechat_article_images/
-/assets/
+
+# assets：README 用的截图要进仓库，其它临时素材忽略
+/assets/*
+!/assets/screenshots/
+!/assets/screenshots/*
 
 # 公众号草稿
 /公众号发布_*.html
