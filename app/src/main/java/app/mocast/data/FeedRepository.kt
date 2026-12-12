@@ -116,8 +116,71 @@ class FeedRepository(
     suspend fun refreshAll(): Int = withContext(Dispatchers.IO) {
         var ok = 0
         for (show in shows()) {
+            // 本地音频没有 feed，跳过；否则每次自动刷新都白跑一次并记一次失败。
+            if (show.source == SOURCE_LOCAL) continue
             runCatching { refresh(show) }.onSuccess { ok++ }
         }
         ok
+    }
+
+    /**
+     * 本地音频：把用户选中的音频文件收进一个虚拟节目「本地文件」。
+     *
+     * 和订阅走同一套 Room 表，所以首页卡片、节目详情、进度、已听、队列、本机 ASR
+     * 全都不用改。同一个文件重复导入按 id 去重，保留旧的已听/进度记录。
+     */
+    suspend fun importLocalAudio(incoming: List<Episode>): Show = withContext(Dispatchers.IO) {
+        val existing = store.loadEpisodes(LOCAL_SHOW_ID)
+        // 已存在的排前面，去重时保留旧的 played / 进度关联；新导入的补在后面。
+        // 但标题/时长用信息更全的那份覆盖旧的（以前内嵌标签「E13-南添」被当成标题存过）。
+        val byId = incoming.associateBy { it.id }
+        val merged = (existing.map { old ->
+            val fresh = byId[old.id] ?: return@map old
+            old.copy(
+                title = listOf(old.title, fresh.title).maxByOrNull { it.length } ?: old.title,
+                durationSec = if (fresh.durationSec > 0) fresh.durationSec else old.durationSec
+            )
+        } + incoming)
+            .distinctBy { it.id }
+            .sortedByDescending { it.publishedAt }
+        store.saveEpisodes(LOCAL_SHOW_ID, merged)
+        val show = Show(
+            id = LOCAL_SHOW_ID,
+            title = "本地文件",
+            author = "本机音频",
+            artwork = "",
+            description = "手机里的音频文件，只在本机播放，不经网络。",
+            feedUrl = "",
+            source = SOURCE_LOCAL,
+            lastUpdated = System.currentTimeMillis(),
+            episodeCount = merged.size
+        )
+        store.upsertShow(show)
+        show
+    }
+
+    /**
+     * 从「本地文件」里删掉一集（0.4.9 补项）。
+     *
+     * 只删库里的条目和它自己的进度/字幕，用户手机里的那个音频文件原封不动。
+     * 删空了就把这个虚拟节目一并撤掉，首页不留一张空卡片。
+     */
+    suspend fun removeLocalEpisode(episodeId: String): List<Episode> = withContext(Dispatchers.IO) {
+        store.removeEpisode(episodeId)
+        val left = store.loadEpisodes(LOCAL_SHOW_ID)
+        if (left.isEmpty()) {
+            store.removeShow(LOCAL_SHOW_ID)
+        } else {
+            store.listShows().firstOrNull { it.id == LOCAL_SHOW_ID }?.let {
+                store.upsertShow(it.copy(episodeCount = left.size))
+            }
+        }
+        left
+    }
+
+    companion object {
+        /** 本地音频用的虚拟节目 id，和任何 feed 的 MD5 都不会冲突。 */
+        const val LOCAL_SHOW_ID = "local"
+        const val SOURCE_LOCAL = "local"
     }
 }

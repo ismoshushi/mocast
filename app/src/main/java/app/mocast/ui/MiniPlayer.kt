@@ -53,6 +53,9 @@ fun MiniPlayer(
     modifier: Modifier = Modifier
 ) {
     val episode = state.currentEpisode ?: return
+    // 节目名/封面按「这集属于谁」取，不看 currentShow：后者是最后打开的节目页，
+    // 从 A 节目页切去听本地音频时它还在 A 上，封面就会串成 A 的。
+    val playingShow = state.shows.firstOrNull { it.id == episode.showId } ?: state.currentShow
     val progress = if (state.durationMs > 0) {
         (state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
     } else 0f
@@ -74,7 +77,7 @@ fun MiniPlayer(
                     .padding(start = 10.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Cover(episode.artwork.ifBlank { state.currentShow?.artwork.orEmpty() }, 40.dp)
+                Cover(episode.artwork.ifBlank { playingShow?.artwork.orEmpty() }, 40.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -84,7 +87,7 @@ fun MiniPlayer(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        state.currentShow?.title.orEmpty(),
+                        playingShow?.title.orEmpty(),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

@@ -82,6 +82,25 @@ class RoomStore : AsrTranscriptStore {
     }
 
     /**
+     * 删单集（0.4.9 补项）：连带进度、队列、下载记录、本机 ASR 字幕一起清。
+     *
+     * 只删应用自己那份：下载记录里的 localPath 是 filesDir/downloads 里的副本，
+     * 可以删；本地导入音频的 audioUrl 是用户自己的 content:// 文件，绝不碰。
+     */
+    fun removeEpisode(episodeId: String) = io {
+        val download = runCatching { db.downloadDao().getByEpisode(episodeId) }.getOrNull()
+        db.withTransaction {
+            db.episodeDao().deleteById(episodeId)
+            db.progressDao().deleteByEpisode(episodeId)
+            db.queueDao().deleteByEpisode(episodeId)
+            db.downloadDao().deleteByEpisode(episodeId)
+            db.asrTranscriptDao().deleteByEpisode(episodeId)
+        }
+        download?.localPath?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { java.io.File(it).delete() } }
+    }
+
+    /**
      * 替换某档节目的全部单集（旧 Store.saveEpisodes 语义：一整个事务）。
      * 空 id 的单集跳过（主键 "" 会互相覆盖）；showId 以传入参数为准，
      * 逐条强制覆盖，避免旧 JSON 里 showId 缺失/写错导致单集查不到。

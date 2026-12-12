@@ -49,3 +49,4 @@ app/libs/*.aar
 
 # 公众号草稿
 /公众号发布_*.html
+_backup/

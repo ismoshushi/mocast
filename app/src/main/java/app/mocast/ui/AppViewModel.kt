@@ -2,7 +2,10 @@ package app.mocast.ui
 
 import android.app.Application
 import android.content.ComponentName
+import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
@@ -44,7 +47,9 @@ import app.mocast.net.Http
 import app.mocast.net.KeywordParser
 import app.mocast.net.Opml
 import app.mocast.net.OpmlImportSummary
+import app.mocast.net.PodcastSearch
 import app.mocast.net.ProxyConfig
+import app.mocast.net.RssParser
 import app.mocast.net.SummaryClient
 import app.mocast.net.TranslationClient
 import app.mocast.net.TranslationEstimate
@@ -240,6 +245,11 @@ data class UiState(
     val opmlExportText: String? = null,
     // 0.4.0 P0 收尾：推荐订阅正在订阅的 feedUrl（该卡片按钮置灰防重复点）。
     val subscribingFeedUrl: String? = null,
+    // 推荐页搜索：关键词 / 结果 / 进行中 / 错误或空结果提示。
+    val searchQuery: String = "",
+    val searchResults: List<PodcastSearch.Result> = emptyList(),
+    val searching: Boolean = false,
+    val searchError: String? = null,
     // 0.4.0 P0 收尾：翻译连接测试（进行中 / 结果文案 / 是否成功，null=没测过）。
     val testRunning: Boolean = false,
     val testResult: String? = null,
@@ -293,10 +303,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var sleepDeadlineMs: Long? = null
     /** 本集已标过已听（避免 500ms 轮询里反复写库）；换集时清掉。 */
     private var markedPlayedEpisodeId: String? = null
+    /** 本集是什么时候点开的、点开后有没有真的播起来（判断「秒完」用）。 */
+    private var episodeOpenedAt = 0L
+    private var playedSinceOpen = false
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _ui.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) playedSinceOpen = true
             if (!isPlaying) saveProgressAsync()
         }
 
@@ -308,7 +322,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     cancelSleep()
                     return
                 }
+                // 刚点开、还没真正播过就 ENDED：不是听完，是进度贴着文件末尾（或文件本身放不出来）。
+                // 这种直接接下一集会让用户觉得「点了没反应、跳到别的集」，这里停下来重头播。
+                if (!playedSinceOpen &&
+                    System.currentTimeMillis() - episodeOpenedAt < STALE_END_WINDOW_MS
+                ) {
+                    controller?.seekTo(0)
+                    controller?.play()
+                    return
+                }
                 playNext()
+            }
+        }
+
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            // 播放器报错以前是静默的（按钮点了没反应），这里至少给一句话。
+            val local = _ui.value.currentShow?.source == FeedRepository.SOURCE_LOCAL
+            _ui.update {
+                it.copy(
+                    error = if (local) {
+                        "这个文件打不开了（授权可能已失效）。删掉这一集，从文件管理重新导入一次。"
+                    } else {
+                        "播放失败：${error.errorCodeName}"
+                    }
+                )
             }
         }
 
@@ -355,6 +392,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshQueue()
         refreshUnplayedCounts()
+        viewModelScope.launch(Dispatchers.IO) { dropUnreadableLocal() }
         viewModelScope.launch { connectPlayer() }
         viewModelScope.launch {
             updateManager.state.collect { state -> _ui.update { it.copy(update = state) } }
@@ -540,6 +578,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh(showId: String) {
         val show = _ui.value.shows.firstOrNull { it.id == showId } ?: return
+        // 「本地文件」没有 feed，刷新只会拿空 feedUrl 去抓、白报一次错。
+        if (show.source == FeedRepository.SOURCE_LOCAL) return
         _ui.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             runCatching { repo.refresh(show) }
@@ -583,6 +623,222 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 打开本机音频：系统「打开方式」、文件管理器、其他 App 分享进来的
+     * content:// 或 file:// 音频都走这里。
+     *
+     * 先把它收进「本地文件」这个虚拟节目（和订阅同一套 Room 表），再照常进播放页，
+     * 所以进度、已听、队列、本机 ASR 字幕全都能直接用。
+     */
+    fun openLocalAudio(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(busy = true, error = null) }
+            val episodes = withContext(Dispatchers.IO) { buildLocalEpisodes(uris) }
+            if (episodes.isEmpty()) {
+                _ui.update { it.copy(busy = false, error = "读不出这个文件里的音频，换一个试试") }
+                return@launch
+            }
+            runCatching { repo.importLocalAudio(episodes) }
+                .onFailure {
+                    _ui.update { s -> s.copy(busy = false, error = "导入本地音频失败：${it.message}") }
+                    return@launch
+                }
+            _ui.update { s -> s.copy(shows = repo.shows(), busy = false) }
+            openEpisode(episodes.first())
+        }
+    }
+
+    /** 「本地文件」里删一集（0.4.9 补项）：只从列表里去掉，手机上的原文件不动。 */
+    fun deleteLocalEpisode(episode: Episode) {
+        viewModelScope.launch {
+            val isCurrent = _ui.value.currentEpisode?.id == episode.id
+            val left = runCatching { repo.removeLocalEpisode(episode.id) }.getOrNull()
+            if (left == null) {
+                _ui.update { it.copy(error = "删除失败，再试一次") }
+                return@launch
+            }
+            deleteLocalCopy(episode.audioUrl)
+            if (isCurrent) {
+                controller?.stop()
+            }
+            val empty = left.isEmpty()
+            _ui.update { s ->
+                val backHome = empty && s.screen is Screen.ShowDetail &&
+                    s.currentShow?.id == FeedRepository.LOCAL_SHOW_ID
+                s.copy(
+                    shows = repo.shows(),
+                    episodes = if (s.currentShow?.id == FeedRepository.LOCAL_SHOW_ID) left else s.episodes,
+                    currentShow = if (empty) null else s.currentShow,
+                    currentEpisode = if (isCurrent) null else s.currentEpisode,
+                    isPlaying = if (isCurrent) false else s.isPlaying,
+                    positionMs = if (isCurrent) 0L else s.positionMs,
+                    durationMs = if (isCurrent) 0L else s.durationMs,
+                    screen = if (backHome) Screen.Home else s.screen
+                )
+            }
+            refreshUnplayedCounts()
+        }
+    }
+
+    /** 把一批 URI 读成 Episode：标题在文件名和内嵌标签里挑信息更全的那个。 */
+    private fun buildLocalEpisodes(uris: List<Uri>): List<Episode> {
+        val app = getApplication<Application>()
+        val now = System.currentTimeMillis()
+        return uris.mapNotNull { uri ->
+            // 争取一个跨重启还有效的读权限；部分来源不支持持久化，失败就只这一次能读。
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val info = localFileInfo(app, uri)
+            val baseName = info.name.substringBeforeLast('.', info.name).trim()
+            var metaTitle = ""
+            var durationSec = 0
+            // 两条路读元数据：先按 uri（provider 直接给流），失败再用文件描述符。
+            // 分享进来的 MediaStore uri 经常只有 fd 这条路能读出来。
+            for (useFd in listOf(false, true)) {
+                if (durationSec > 0 || metaTitle.isNotBlank()) break
+                runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        if (useFd) {
+                            app.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                                retriever.setDataSource(pfd.fileDescriptor)
+                            } ?: return@runCatching
+                        } else {
+                            retriever.setDataSource(app, uri)
+                        }
+                        metaTitle = retriever
+                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                            ?.trim()
+                            .takeIf { !it.isNullOrBlank() }
+                            .orEmpty()
+                        durationSec = (
+                            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull() ?: 0L
+                            ).div(1000L).toInt()
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }
+            }
+            val id = RssParser.stableId(
+                "local",
+                if (info.name.isNotBlank()) "${info.name}|${info.size}" else uri.toString()
+            )
+            Episode(
+                id = id,
+                showId = FeedRepository.LOCAL_SHOW_ID,
+                title = pickLocalTitle(baseName, metaTitle),
+                description = "",
+                // 分享/文件管理给的 content:// 授权大多是临时的，App 一重启播放器就打不开
+                // （SecurityException: provider not exported）。所以导入时就把音频拷进
+                // 应用私有目录，之后播的是自己这份，永不失效。
+                audioUrl = copyLocalAudio(app, uri, id, baseName) ?: uri.toString(),
+                pageUrl = "",
+                artwork = "",
+                durationSec = durationSec,
+                publishedAt = now,
+                transcriptUrl = "",
+                transcriptType = ""
+            )
+        }
+    }
+
+    /** 把选中的音频复制到 filesDir/local/，返回 file:// 地址；复制失败返回 null（退回原 uri）。 */
+    private fun copyLocalAudio(app: Application, uri: Uri, id: String, baseName: String): String? {
+        if (uri.scheme == "file") {
+            // 已经是本机路径，能用就直接用，不白占一份空间。
+            val path = uri.path.orEmpty()
+            if (path.isNotBlank() && java.io.File(path).canRead()) return uri.toString()
+        }
+        val ext = baseName.substringAfterLast('.', "").ifBlank {
+            uri.lastPathSegment?.substringAfterLast('.', "")?.take(5).orEmpty()
+        }.ifBlank { "audio" }
+        val dir = java.io.File(app.filesDir, "local").apply { mkdirs() }
+        val target = java.io.File(dir, "$id.$ext")
+        if (target.exists() && target.length() > 0L) return "file://" + target.absolutePath
+        return runCatching {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                java.io.FileOutputStream(target).use { out -> input.copyTo(out, 256 * 1024) }
+            } ?: return null
+            if (target.length() > 0L) "file://" + target.absolutePath else null
+        }.getOrNull()
+    }
+
+    /** 启动时清掉打不开的本地条目：老版本存的 content:// 授权过期后就永远播不了，直接移除。 */
+    private suspend fun dropUnreadableLocal() {
+        val app = getApplication<Application>()
+        val episodes = runCatching { repo.episodesOf(FeedRepository.LOCAL_SHOW_ID) }.getOrDefault(emptyList())
+        var removed = 0
+        for (ep in episodes) {
+            if (!ep.audioUrl.startsWith("content://")) continue
+            val ok = runCatching {
+                app.contentResolver.openInputStream(Uri.parse(ep.audioUrl))?.use { it.read() } != null
+            }.getOrDefault(false)
+            if (ok) continue
+            runCatching { repo.removeLocalEpisode(ep.id) }
+            removed++
+        }
+        if (removed > 0) {
+            _ui.update { it.copy(shows = repo.shows()) }
+        }
+    }
+
+    /** 删除本地音频自己那份副本（用户手机里的原文件不动）。 */
+    private fun deleteLocalCopy(audioUrl: String) {
+        if (!audioUrl.startsWith("file://")) return
+        val path = audioUrl.removePrefix("file://")
+        val localDir = java.io.File(getApplication<Application>().filesDir, "local").absolutePath
+        if (path.startsWith(localDir)) runCatching { java.io.File(path).delete() }
+    }
+
+    /**
+     * 「02 E13 先实事求是，再去谈投资.m4a」的文件名比内嵌标题「E13-南添」全得多，
+     * 播客文件基本都是这种情况（标签被压成了节目名+集号），所以短的那个不采用。
+     */
+    private fun pickLocalTitle(baseName: String, metaTitle: String): String {
+        val name = baseName.trim()
+        val meta = metaTitle.trim()
+        return when {
+            name.isBlank() && meta.isBlank() -> "本地音频"
+            name.isBlank() -> meta
+            meta.isBlank() -> name
+            meta.all { it.isDigit() } -> name
+            meta.length < name.length -> name
+            else -> meta
+        }
+    }
+
+    /** 文件名 + 字节数：content:// 与 file:// 两种来源都尽量问到。 */
+    private fun localFileInfo(app: Application, uri: Uri): LocalFileInfo {
+        if (uri.scheme == "content") {
+            runCatching {
+                app.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null, null, null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else ""
+                        val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                        if (name.isNotBlank()) return LocalFileInfo(name, size)
+                    }
+                }
+            }
+        }
+        val path = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+        val size = runCatching { java.io.File(uri.path.orEmpty()).length() }.getOrDefault(0L)
+        return LocalFileInfo(path, size)
+    }
+
+    private data class LocalFileInfo(val name: String, val size: Long)
+
     fun openEpisode(episode: Episode) {
         // 换集前先把上一集听到哪存下来，否则一路「下一集」听过去，中间那些都没进度。
         saveProgressAsync()
@@ -593,7 +849,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 从队列里点的单集就是“正在播的”，播了就出队（队列弹窗点播、播完自动接队首都走这里）。
         if (_ui.value.queue.any { it.id == episode.id }) removeFromQueue(episode.id)
         val show = _ui.value.shows.firstOrNull { it.id == episode.showId }
-        val saved = repo.progressOf(episode.id)
+        // 听完的集（进度停在结尾）再点开要从头播：否则 setMediaItem 一进去就贴着末尾，
+        // 播放器立刻 STATE_ENDED，接着自动接下一集，看起来就是「点已下载的没反应、跳到新的一集」。
+        val rawSaved = repo.progressOf(episode.id)
+        val saved = if (episode.durationSec > 0 &&
+            rawSaved >= episode.durationSec.toLong() * 1000L * RESUME_END_PERCENT / 100L
+        ) 0L else rawSaved
+        episodeOpenedAt = System.currentTimeMillis()
+        playedSinceOpen = false
         _ui.update {
             it.copy(
                 screen = Screen.Player(episode.showId, episode.id),
@@ -1603,6 +1866,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- 推荐页搜索 ----
+
+    fun setSearchQuery(query: String) = _ui.update { it.copy(searchQuery = query, searchError = null) }
+
+    fun clearSearch() = _ui.update {
+        it.copy(searchQuery = "", searchResults = emptyList(), searching = false, searchError = null)
+    }
+
+    /** 搜播客（iTunes）。结果为空给一句提示，不算错误。 */
+    fun searchPodcasts(query: String) {
+        val term = query.trim()
+        if (term.isBlank() || _ui.value.searching) return
+        _ui.update { it.copy(searching = true, searchError = null, searchQuery = term, searchResults = emptyList()) }
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { PodcastSearch.search(term) } }
+                .onSuccess { hits ->
+                    _ui.update {
+                        it.copy(
+                            searching = false,
+                            searchResults = hits,
+                            searchError = if (hits.isEmpty()) "没搜到节目，换个关键词试试" else null
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update { it.copy(searching = false, searchError = friendly(e)) }
+                }
+        }
+    }
+
     /** 翻译连接测试：测的是调用方传进来的设置（翻译页正在编辑、还没保存的值），不保存、不写缓存。 */
     fun testConnection(settings: Settings) {
         if (_ui.value.testRunning) return
@@ -2031,6 +2324,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val REQUEST_GAP_MS = 300L
         /** 进度到这个百分比即算已听（0.4.0 补项）。 */
         private const val PLAYED_THRESHOLD_PERCENT = 95L
+        /** 进度已经在这个百分比之后的集，再点开就从 0 播（已经听完，续播等于直接结束）。 */
+        private const val RESUME_END_PERCENT = 98L
+        /** 点开后多久内 ENDED 算「秒完」——不当成听完，不自动接下一集。 */
+        private const val STALE_END_WINDOW_MS = 3_000L
         /** 总结分段：每段最多多少字符，太长就分段提要点再合成。 */
         private const val SUMMARY_CHUNK_CHARS = 6_000
     }

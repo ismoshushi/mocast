@@ -45,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mocast.data.Episode
+import app.mocast.data.FeedRepository
 import app.mocast.data.room.DownloadEntity
 import app.mocast.download.DownloadProgress
 import app.mocast.download.DownloadState
@@ -65,12 +66,15 @@ fun ShowScreen(
     onEnqueue: (Episode) -> Unit,
     onTogglePlayed: (Episode) -> Unit,
     onToggleUnplayedOnly: () -> Unit,
+    // 「本地文件」这个虚拟节目才给单集删除（删的是列表条目，不动手机上的原文件）。
+    onDeleteEpisode: (Episode) -> Unit = {},
     showMiniPlayer: Boolean = false
 ) {
     val show = state.currentShow ?: return
-    // 0.4.0 补项：“只看未听”只过滤展示，不动 state.episodes（自动接下一集仍按全表走）。
+    val localShow = show.id == FeedRepository.LOCAL_SHOW_ID
     val unplayedCount = state.episodes.count { !it.played }
     val visibleEpisodes = if (state.showUnplayedOnly) state.episodes.filter { !it.played } else state.episodes
+    var pendingDelete by remember { mutableStateOf<Episode?>(null) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -84,16 +88,19 @@ fun ShowScreen(
                     }
                 },
                 actions = {
-                    if (state.busy) {
-                        CircularProgressIndicator(
-                            Modifier
-                                .padding(12.dp)
-                                .size(20.dp),
-                            strokeWidth = 2.dp
-                        )
-                    } else {
-                        IconButton(onClick = onRefresh) {
-                            Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                    // 「本地文件」没有 feed，刷新按钮只会报错，直接不显示。
+                    if (!localShow) {
+                        if (state.busy) {
+                            CircularProgressIndicator(
+                                Modifier
+                                    .padding(12.dp)
+                                    .size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            IconButton(onClick = onRefresh) {
+                                Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                            }
                         }
                     }
                     IconButton(onClick = onDelete) {
@@ -199,10 +206,29 @@ fun ShowScreen(
                     onCancelDownload = { onCancelDownload(episode) },
                     onDeleteDownload = { onDeleteDownload(episode) },
                     onEnqueue = { onEnqueue(episode) },
-                    onTogglePlayed = { onTogglePlayed(episode) }
+                    onTogglePlayed = { onTogglePlayed(episode) },
+                    deletable = localShow,
+                    onDeleteEpisode = { pendingDelete = episode }
                 )
             }
         }
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("从列表删除") },
+            text = { Text("只把《${target.title}》从「本地文件」里移掉，手机上的原文件不会被删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteEpisode(target)
+                    pendingDelete = null
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
     }
 
     if (state.confirmDeleteShowId != null) {
@@ -232,7 +258,9 @@ private fun EpisodeRow(
     onCancelDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
     onEnqueue: () -> Unit,
-    onTogglePlayed: () -> Unit
+    onTogglePlayed: () -> Unit,
+    deletable: Boolean = false,
+    onDeleteEpisode: () -> Unit = {}
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
@@ -362,6 +390,12 @@ private fun EpisodeRow(
                         text = { Text(if (episode.played) "标为未听" else "标为已听") },
                         onClick = { menuOpen = false; onTogglePlayed() }
                     )
+                    if (deletable) {
+                        DropdownMenuItem(
+                            text = { Text("从列表删除", color = MaterialTheme.colorScheme.error) },
+                            onClick = { menuOpen = false; onDeleteEpisode() }
+                        )
+                    }
                 }
             }
         }

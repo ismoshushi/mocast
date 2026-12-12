@@ -27,6 +27,12 @@ object RssParser {
     }
 
     fun parse(xml: String, showId: String, source: String): ParsedFeed {
+        // 源站挂了或者被拦时经常回一张网页。直接丢给 XML 解析器只会抛出
+        // “Unexpected token (position:START_DOCUMENT null@1:1 …)” 这种看不懂的话。
+        val head = xml.trimStart().take(200).lowercase(Locale.US)
+        if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+            throw IllegalStateException("这个源已失效（地址返回的是网页，多半 403），换个来源试试")
+        }
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
         parser.setInput(ByteArrayInputStream(xml.toByteArray()), null)
@@ -37,21 +43,25 @@ object RssParser {
         var description = ""
         val items = mutableListOf<Episode>()
 
-        while (true) {
-            val event = parser.next()
-            if (event == XmlPullParser.END_DOCUMENT) break
-            if (event != XmlPullParser.START_TAG) continue
-            when (parser.name.lowercase(Locale.US)) {
-                "item", "entry" -> {
-                    val ep = readItem(parser, showId, artwork)
-                    if (ep != null) items.add(ep)
+        try {
+            while (true) {
+                val event = parser.next()
+                if (event == XmlPullParser.END_DOCUMENT) break
+                if (event != XmlPullParser.START_TAG) continue
+                when (parser.name.lowercase(Locale.US)) {
+                    "item", "entry" -> {
+                        val ep = readItem(parser, showId, artwork)
+                        if (ep != null) items.add(ep)
+                    }
+                    "title" -> if (title.isEmpty()) title = readText(parser)
+                    "itunes:author", "author" -> if (author.isEmpty()) author = readText(parser)
+                    "itunes:image" -> if (artwork.isEmpty()) artwork = attr(parser, "href")
+                    "media:thumbnail" -> if (artwork.isEmpty()) artwork = attr(parser, "url")
+                    "description", "subtitle", "itunes:summary" -> if (description.isEmpty()) description = readText(parser)
                 }
-                "title" -> if (title.isEmpty()) title = readText(parser)
-                "itunes:author", "author" -> if (author.isEmpty()) author = readText(parser)
-                "itunes:image" -> if (artwork.isEmpty()) artwork = attr(parser, "href")
-                "media:thumbnail" -> if (artwork.isEmpty()) artwork = attr(parser, "url")
-                "description", "subtitle", "itunes:summary" -> if (description.isEmpty()) description = readText(parser)
             }
+        } catch (e: org.xmlpull.v1.XmlPullParserException) {
+            throw IllegalStateException("这个地址返回的内容不是播客 RSS（源可能已失效或被拦）", e)
         }
 
         if (title.isEmpty()) title = "未命名节目"

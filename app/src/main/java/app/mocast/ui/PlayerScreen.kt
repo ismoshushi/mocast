@@ -142,7 +142,10 @@ fun PlayerScreen(
     onDismissWordHint: () -> Unit = {}
 ) {
     val episode = state.currentEpisode ?: return
-    val showTitle = state.currentShow?.title.orEmpty()
+    // 封面/节目名按「这集属于哪个节目」取，不用 currentShow：
+    // 从别的节目页切去听本地音频时，currentShow 还停在上一张节目卡上，封面就会串。
+    val playingShow = state.shows.firstOrNull { it.id == episode.showId } ?: state.currentShow
+    val showTitle = playingShow?.title.orEmpty()
     val total = if (state.durationMs > 0) state.durationMs else 1L
     // 总结弹窗的「复制」：一键把整段总结塞进剪贴板，不用长按选。
     val clipboard = LocalClipboardManager.current
@@ -246,7 +249,7 @@ fun PlayerScreen(
                                         context = context,
                                         episode = episode,
                                         showTitle = showTitle,
-                                        fallbackArtwork = state.currentShow?.artwork.orEmpty()
+                                        fallbackArtwork = playingShow?.artwork.orEmpty()
                                     )
                                 }
                                 sharing = false
@@ -273,7 +276,7 @@ fun PlayerScreen(
                 .padding(horizontal = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Cover(episode.artwork.ifBlank { state.currentShow?.artwork.orEmpty() }, 44.dp)
+                Cover(episode.artwork.ifBlank { playingShow?.artwork.orEmpty() }, 44.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

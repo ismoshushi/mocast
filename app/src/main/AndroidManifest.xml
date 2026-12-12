@@ -33,6 +33,52 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 文件管理器里「打开音频」：照 Mosi 的做法，显式列全 mime + 带 label，
+                 这样选择器里显示的就是「MoCast 打开播放」而不是光秃秃一个应用名。 -->
+            <intent-filter android:label="MoCast 打开播放">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="audio/mpeg" />
+                <data android:mimeType="audio/mp3" />
+                <data android:mimeType="audio/x-mpeg" />
+                <data android:mimeType="audio/mp4" />
+                <data android:mimeType="audio/m4a" />
+                <data android:mimeType="audio/x-m4a" />
+                <data android:mimeType="audio/aac" />
+                <data android:mimeType="audio/wav" />
+                <data android:mimeType="audio/x-wav" />
+                <data android:mimeType="audio/flac" />
+                <data android:mimeType="audio/x-flac" />
+                <data android:mimeType="audio/ogg" />
+                <data android:mimeType="application/ogg" />
+            </intent-filter>
+            <!-- 别的 App「分享音频」到 MoCast（微信/QQ/网盘的发送、分享面板） -->
+            <intent-filter android:label="MoCast 接收音频">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter android:label="MoCast 接收音频">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!-- 有些文件管理器点 .m4a 时压根不带 mimeType：这种 intent 只能匹配没写 type 的过滤器，
+                 否则「打开方式」里根本看不到 MoCast。带上类型时走上面那条，互不干扰。 -->
+            <intent-filter android:label="MoCast 打开播放">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+            </intent-filter>
         </activity>
 
         <service

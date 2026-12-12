@@ -20,6 +20,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,12 +35,18 @@ import kotlinx.coroutines.delay
 @Composable
 fun AppRoot(vm: AppViewModel) {
     val state by vm.ui.collectAsStateWithLifecycle()
+    // 首页右上角「+」的底部菜单（本地导入 / 添加播客 / 发现节目）。
+    var addSheet by remember { mutableStateOf(false) }
 
     // 0.4.0 P0 收尾：OPML 导入（系统文件选择器）与导出（SAF 保存文件）。
     // 导入的 Uri 直接交给 ViewModel 读；导出先由 ViewModel 备好文本，再弹保存框。
     val importOpmlLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri -> if (uri != null) vm.importOpmlUri(uri) }
+    // 本地音频：MP3/M4A/AAC/OGG/WAV 都按 audio/* 过滤，选完直接进「本地文件」并播放。
+    val openLocalAudioLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> if (uri != null) vm.openLocalAudio(listOf(uri)) }
     val exportOpmlLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/xml")
     ) { uri ->
@@ -83,7 +92,7 @@ fun AppRoot(vm: AppViewModel) {
             when (val screen = state.screen) {
                 Screen.Home -> HomeScreen(
                     state = state,
-                    onAddClick = vm::openAddDialog,
+                    onAddClick = { addSheet = true },
                     onDismissAdd = vm::dismissAddDialog,
                     onSubmit = vm::addSubscription,
                     onOpenShow = vm::openShow,
@@ -115,7 +124,10 @@ fun AppRoot(vm: AppViewModel) {
                 Screen.Recommended -> RecommendedScreen(
                     state = state,
                     onBack = vm::back,
-                    onSubscribe = vm::subscribeRecommended
+                    onSubscribe = vm::subscribeRecommended,
+                    onQuery = vm::setSearchQuery,
+                    onSearch = vm::searchPodcasts,
+                    onClearSearch = vm::clearSearch
                 )
 
                 Screen.Stats -> StatsScreen(
@@ -172,6 +184,7 @@ fun AppRoot(vm: AppViewModel) {
                     onEnqueue = vm::enqueueEpisode,
                     onTogglePlayed = vm::togglePlayed,
                     onToggleUnplayedOnly = vm::toggleUnplayedOnly,
+                    onDeleteEpisode = vm::deleteLocalEpisode,
                     showMiniPlayer = showMiniPlayer
                 )
 
@@ -265,6 +278,28 @@ fun AppRoot(vm: AppViewModel) {
                         TextButton(onClick = vm::consumeError) { Text("知道了") }
                     }
                 }
+            }
+
+            if (addSheet) {
+                AddSheet(
+                    onDismiss = { addSheet = false },
+                    onImportLocal = {
+                        addSheet = false
+                        importOpmlLauncher.launch("*/*")
+                    },
+                    onOpenLocalAudio = {
+                        addSheet = false
+                        openLocalAudioLauncher.launch("audio/*")
+                    },
+                    onAddPodcast = {
+                        addSheet = false
+                        vm.openAddDialog()
+                    },
+                    onDiscover = {
+                        addSheet = false
+                        vm.openRecommended()
+                    }
+                )
             }
         }
     }
