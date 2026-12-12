@@ -213,7 +213,15 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    /** 「跳过这个版本」记住的 versionCode；下次检查到同一版就不再弹窗。 */
+    fun skippedUpdateCode(): Int = prefs.getInt(KEY_SKIP_UPDATE, 0)
+
+    fun skipUpdate(code: Int) {
+        prefs.edit().putInt(KEY_SKIP_UPDATE, code).apply()
+    }
+
     companion object {
+        private const val KEY_SKIP_UPDATE = "skippedUpdateCode"
         private const val KEY_BASE = "baseUrl"
         private const val KEY_KEY = "apiKey"
         private const val KEY_MODEL = "model"

@@ -55,6 +55,7 @@ import app.mocast.net.TranslationClient
 import app.mocast.net.TranslationEstimate
 import app.mocast.net.TranslationPricing
 import app.mocast.play.PlaybackService
+import app.mocast.update.UpdateInfo
 import app.mocast.update.UpdateManager
 import app.mocast.update.UpdateState
 import app.mocast.work.RefreshScheduler
@@ -194,6 +195,10 @@ data class UiState(
     val speed: Float = 1f,
     val settings: Settings = Settings(),
     val update: UpdateState = UpdateState.Idle,
+    /** 启动时查到新版要弹的底部升级卡；null = 不弹。 */
+    val updatePrompt: UpdateInfo? = null,
+    /** 升级卡里「展开全部更新内容」是否展开。 */
+    val updatePromptExpanded: Boolean = false,
     val busy: Boolean = false,
     val addDialog: Boolean = false,
     val confirmDeleteShowId: String? = null,
@@ -395,7 +400,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { dropUnreadableLocal() }
         viewModelScope.launch { connectPlayer() }
         viewModelScope.launch {
-            updateManager.state.collect { state -> _ui.update { it.copy(update = state) } }
+            updateManager.state.collect { state ->
+                _ui.update { s ->
+                    // 查到新版且没被「跳过这个版本」按住：自动弹升级卡。
+                    val prompt = if (state is UpdateState.Available &&
+                        state.info.versionCode != settingsStore.skippedUpdateCode()
+                    ) {
+                        s.updatePrompt ?: state.info
+                    } else {
+                        s.updatePrompt
+                    }
+                    s.copy(update = state, updatePrompt = prompt)
+                }
+            }
+        }
+        // 每次打开 App 自检一次更新（失败静默，不打扰）。
+        viewModelScope.launch {
+            delay(1200)
+            updateManager.check()
         }
         refreshDownloads()
         viewModelScope.launch {
@@ -549,6 +571,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkUpdate() = updateManager.check()
+
+    /** 升级卡：稍后。这次不弹了，下次开 App 再查。 */
+    fun dismissUpdatePrompt() = _ui.update { it.copy(updatePrompt = null, updatePromptExpanded = false) }
+
+    /** 升级卡：跳过这个版本。记下 versionCode，同版不再打扰。 */
+    fun skipUpdateVersion() {
+        _ui.value.updatePrompt?.let { settingsStore.skipUpdate(it.versionCode) }
+        dismissUpdatePrompt()
+    }
+
+    fun toggleUpdatePromptExpanded() =
+        _ui.update { it.copy(updatePromptExpanded = !it.updatePromptExpanded) }
 
     fun downloadUpdate() = updateManager.download()
 

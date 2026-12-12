@@ -301,6 +301,22 @@ fun AppRoot(vm: AppViewModel) {
                     }
                 )
             }
+
+            // 启动自检到新版时的底部升级卡（样式照涛声）。
+            state.updatePrompt?.let { info ->
+                UpdateSheet(
+                    info = info,
+                    state = state.update,
+                    expanded = state.updatePromptExpanded,
+                    onToggleExpand = vm::toggleUpdatePromptExpanded,
+                    onUpdate = vm::downloadUpdate,
+                    onInstall = vm::installUpdate,
+                    onLater = vm::dismissUpdatePrompt,
+                    onSkip = vm::skipUpdateVersion,
+                    canInstall = vm::canInstallUpdate,
+                    onDismiss = vm::dismissUpdatePrompt
+                )
+            }
         }
     }
 }
