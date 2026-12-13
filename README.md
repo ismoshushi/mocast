@@ -175,6 +175,18 @@ FeedRepository
 
 也感谢一路上被用到的那些开源项目，以及每一个把字幕老老实实写进 feed 里的节目制作方 —— 没有这些，双语这一层根本无从谈起。
 
+## 联系 & 赞赏
+
+- X：[@idsahm](https://x.com/idsahm)
+- 微信：`ismoshushi`（加的时候备注一下 MoCast）
+- Bug 和需求直接提 Issue / PR 就行，想聊点别的来 X 或微信找我
+
+如果 MoCast 帮你把通勤路上的那期节目听明白了，欢迎扫码赞赏，支持后面的版本继续做下去。
+
+| 微信联系 | 赞赏支持 |
+| --- | --- |
+| <img src="assets/contact/wechat-contact.jpg" width="200"> | <img src="assets/contact/wechat-reward.jpg" width="200"> |
+
 ## 许可证
 
 MoCast 整体代码采用 [GNU AGPL-3.0](LICENSE) 协议开源。

@@ -175,6 +175,18 @@ Thanks to SubCast's author for open-sourcing it and for sticking with the AGPL �
 
 Thanks also to the open-source projects used along the way, and to every producer who puts an honest transcript in their feed — without them, the bilingual layer wouldn't exist at all.
 
+## Contact & support
+
+- X: [@idsahm](https://x.com/idsahm)
+- WeChat: `ismoshushi` (mention MoCast when adding me)
+- Bugs and feature requests are welcome as an issue or PR; for anything else, find me on X or WeChat
+
+If MoCast helped you actually follow an episode on the commute, you can tip with the code below — it keeps the next versions coming.
+
+| WeChat | Tip |
+| --- | --- |
+| <img src="assets/contact/wechat-contact.jpg" width="200"> | <img src="assets/contact/wechat-reward.jpg" width="200"> |
+
 ## License
 
 MoCast is released under the [GNU AGPL-3.0](LICENSE).

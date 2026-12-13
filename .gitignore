@@ -42,10 +42,12 @@ app/libs/*.aar
 /shots/
 /wechat_article_images/
 
-# assets：README 用的截图要进仓库，其它临时素材忽略
+# assets：README 用的截图与二维码要进仓库，其它临时素材忽略
 /assets/*
 !/assets/screenshots/
 !/assets/screenshots/*
+!/assets/contact/
+!/assets/contact/*
 
 # 公众号草稿
 /公众号发布_*.html
