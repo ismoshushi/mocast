@@ -178,12 +178,12 @@ Thanks also to the open-source projects used along the way, and to every produce
 ## Contact & support
 
 - X: [@idsahm](https://x.com/idsahm)
-- WeChat: `ismoshushi` (mention MoCast when adding me)
+- WeChat: `ismoshushi`
 - Bugs and feature requests are welcome as an issue or PR; for anything else, find me on X or WeChat
 
 If MoCast helped you actually follow an episode on the commute, you can tip with the code below — it keeps the next versions coming.
 
-| WeChat | Tip |
+| WeChat (mention MoCast when adding me) | Tip |
 | --- | --- |
 | <img src="assets/contact/wechat-contact.jpg" width="200"> | <img src="assets/contact/wechat-reward.jpg" width="200"> |
 
