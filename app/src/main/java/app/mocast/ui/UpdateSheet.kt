@@ -45,7 +45,7 @@ import app.mocast.update.UpdateState
 /**
  * 打开 App 时查到新版的底部升级卡。
  *
- * 结构照涛声：标题「MoCast 0.5.0 来了」+ 一行「完整安装包 · 47.9 MB」+ 更新说明（可展开），
+ * 标题「MoCast 0.5.0 来了」+ 一行「完整安装包 · 47.9 MB」+ 更新说明（可展开），
  * 底部「立即更新 / 稍后 / 跳过这个版本」。下载进度直接长在这张卡里，不跳页。
  */
 @OptIn(ExperimentalMaterial3Api::class)

@@ -302,7 +302,7 @@ fun AppRoot(vm: AppViewModel) {
                 )
             }
 
-            // 启动自检到新版时的底部升级卡（样式照涛声）。
+            // 启动自检到新版时弹的底部升级卡。
             state.updatePrompt?.let { info ->
                 UpdateSheet(
                     info = info,
