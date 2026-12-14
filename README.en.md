@@ -8,7 +8,7 @@ Subscribe with a single link: RSS, Apple Podcasts, YouTube, Xiaoyuzhou. Shows an
 
 Playback is built for the commute you actually have: it keeps going when you switch apps, lock the screen or unplug headphones; speed steps, skip ±15 seconds, resume, auto-play next. Foreign-language episodes can be translated episode-wide, with original / translation / both switched on the fly — tap a line to jump back to that moment. Translations stay on the device.
 
-The current version is 0.5.0.
+The current version is 0.5.1.
 
 ## Screenshots
 
