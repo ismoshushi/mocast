@@ -178,7 +178,6 @@ FeedRepository
 ## 联系 & 赞赏
 
 - X：[@idsahm](https://x.com/idsahm)
-- 微信：`ismoshushi`
 - Bug 和需求直接提 Issue / PR 就行，想聊点别的来 X 或微信找我
 
 如果 MoCast 帮你把通勤路上的那期节目听明白了，欢迎扫码赞赏，支持后面的版本继续做下去。
