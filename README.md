@@ -182,7 +182,7 @@ FeedRepository
 
 如果 MoCast 帮你把通勤路上的那期节目听明白了，欢迎扫码赞赏，支持后面的版本继续做下去。
 
-| 微信联系（加的时候备注一下 MoCast） | 赞赏支持 |
+| 微信联系（备注 MoCast） | 赞赏支持 |
 | --- | --- |
 | <img src="assets/contact/wechat-contact.jpg" width="200"> | <img src="assets/contact/wechat-reward.jpg" width="200"> |
 
