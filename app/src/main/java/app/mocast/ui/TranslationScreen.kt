@@ -116,7 +116,11 @@ fun TranslationScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = { onSave(editedSettings()) }) { Text("保存") }
+                    TextButton(onClick = {
+                        onSave(editedSettings())
+                        // 从这一页点保存才回上一页；切服务商只落库、留在原页。
+                        onBack()
+                    }) { Text("保存") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background

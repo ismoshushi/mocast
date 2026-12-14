@@ -630,7 +630,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Http.configure(ProxyConfig.fromSettings(settings))
         // 自动刷新开关改了立即重排/取消周期任务。
         RefreshScheduler.schedule(getApplication(), settings)
-        _ui.update { it.copy(settings = settings, screen = Screen.Settings) }
+        // 只存配置，不动导航：翻译服务页里点一下服务商即时生效，不应该被踢回上一页。
+        _ui.update { it.copy(settings = settings) }
     }
 
     fun setThemeMode(mode: ThemeMode) {
