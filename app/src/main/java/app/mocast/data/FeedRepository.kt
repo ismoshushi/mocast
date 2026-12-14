@@ -41,35 +41,53 @@ class FeedRepository(
     suspend fun refresh(show: Show): Show = withContext(Dispatchers.IO) {
         val xml = Http.get(show.feedUrl, "application/rss+xml, application/atom+xml, application/xml, text/xml")
         val parsed = RssParser.parse(xml, show.id, show.source)
+        // 源偶尔会回一页空 feed（防爬、临时故障）。这时整档清空等于把用户的历史听记录删了，
+        // 直接当这次刷新失败处理，库里原样不动。
+        if (parsed.episodes.isEmpty()) throw IllegalStateException("这次抓到的单集是空的，先不动本地记录")
+        val storedCount = store.countEpisodes(show.id)
         val updated = show.copy(
             title = parsed.title.ifBlank { show.title },
             author = parsed.author.ifBlank { show.author },
             artwork = parsed.artwork.ifBlank { show.artwork },
             description = parsed.description.ifBlank { show.description },
             lastUpdated = System.currentTimeMillis(),
-            episodeCount = parsed.episodes.size
+            // 只多不少：源变短时库里保留历史集，数量以库里实际为准。
+            episodeCount = maxOf(parsed.episodes.size, storedCount)
         )
         store.upsertShow(updated)
-        store.saveEpisodes(show.id, parsed.episodes)
-        updated
+        // 增量合并，不整档替换：源里没返回的历史单集（下架、翻页变短）继续留在本地。
+        store.mergeEpisodes(show.id, parsed.episodes)
+        updated.copy(episodeCount = store.countEpisodes(show.id))
     }
 
-    data class TranscriptResult(val cues: List<Cue>, val source: TranscriptSource)
+    /**
+     * @param failed 官方字幕地址这次没拉下来（网络/404/解析失败）。和「这一集本来就没字幕」分开：
+     *   前者应该提示重试，后者才引导去跑 AI 识别。
+     */
+    data class TranscriptResult(
+        val cues: List<Cue>,
+        val source: TranscriptSource,
+        val failed: Boolean = false
+    )
 
     suspend fun transcriptOf(episode: Episode): TranscriptResult = withContext(Dispatchers.IO) {
         // 1. 官方字幕优先；先看本地缓存，命中秒出，不再拉网络。
+        var fetchFailed = false
         if (episode.transcriptUrl.isNotBlank()) {
             val cached = transcriptCache?.load(episode.id, episode.transcriptUrl)
             if (!cached.isNullOrEmpty()) {
                 return@withContext TranscriptResult(cached, TranscriptSource.OFFICIAL)
             }
-            val cues = runCatching {
+            val fetched = runCatching {
                 TranscriptParser.parse(Http.get(episode.transcriptUrl))
-            }.getOrDefault(emptyList())
+            }
+            val cues = fetched.getOrDefault(emptyList())
             if (cues.isNotEmpty()) {
                 transcriptCache?.save(episode.id, episode.transcriptUrl, cues)
                 return@withContext TranscriptResult(cues, TranscriptSource.OFFICIAL)
             }
+            // 拉取成功但解析出 0 条，也归到「这次没拿到」，别直接当成没字幕。
+            fetchFailed = true
             // 官方拉取失败或解析为空：不要直接报错，往下看本地 ASR 缓存。
         }
         // 2. 没有官方字幕（或官方为空）时读 Room ASR 缓存。
@@ -77,11 +95,26 @@ class FeedRepository(
         if (!cached.isNullOrEmpty()) {
             return@withContext TranscriptResult(cached, TranscriptSource.ASR)
         }
-        // 3. 都没有才返回空列表。
-        TranscriptResult(emptyList(), TranscriptSource.NONE)
+        // 3. 都没有：官方那次失败就标 failed，交给界面提示重试。
+        TranscriptResult(emptyList(), TranscriptSource.NONE, failed = fetchFailed)
     }
 
     fun episodesOf(showId: String): List<Episode> = store.loadEpisodes(showId)
+
+    /** 删掉一集的 AI 字幕（译文缓存由界面层一并清，见 AppViewModel.clearAsr）。 */
+    suspend fun clearAsrTranscript(episodeId: String) = withContext(Dispatchers.IO) {
+        store.removeAsrTranscript(episodeId)
+    }
+
+    /** 已经有 AI 字幕的集 id 全集（节目页一次取回，之后增删在内存里跟）。 */
+    fun asrEpisodeIds(): Set<String> = store.asrEpisodeIds()
+
+    /** 读一集的 ASR 原始段（续跑过程中界面要跟着长）。没跑过返回 null。 */
+    fun asrCues(episodeId: String): List<Cue>? =
+        runCatching { asrStore?.loadAsrTranscript(episodeId) }.getOrNull()
+
+    /** 单集按 id 取一条（播完服务自动接下一集后，界面靠它把状态对上）。 */
+    fun getEpisode(episodeId: String): Episode? = store.getEpisode(episodeId)
 
     fun shows(): List<Show> = store.listShows()
 

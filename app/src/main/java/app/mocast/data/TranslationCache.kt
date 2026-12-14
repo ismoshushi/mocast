@@ -52,4 +52,11 @@ class TranslationCache(context: Context) {
             fileOf(episodeId, variant).writeText(arr.toString())
         }
     }
+
+    /** 删掉这一集的全部译文（所有口径、所有难度）。重识别字幕时必须清，否则旧译文按行错位。 */
+    fun clear(episodeId: String) {
+        runCatching {
+            dir.listFiles { f -> f.name.startsWith("${episodeId}_") }?.forEach { it.delete() }
+        }
+    }
 }

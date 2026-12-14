@@ -118,15 +118,22 @@ class AsrService : Service() {
         }
 
         /**
-         * 按 filesDir/downloads/<episodeId>.<ext> 找本地音频。扩展名下载时才定（mp3/m4a/…），
-         * 所以按 "$episodeId." 前缀扫描；命中多个取最大的那个（防重下残留）。
+         * 找这一集的本地音频，两个地方都看：
+         * - filesDir/downloads/<episodeId>.<ext>：从 feed 下载的
+         * - filesDir/local/<episodeId>.<ext>：用户从文件管理器导入时复制出来的那份
+         * 扩展名下载/导入时才定（mp3/m4a/…），所以按 "$episodeId." 前缀扫描；
+         * 命中多个取最大的那个（防重下残留）。
          */
         fun resolveAudioFile(context: Context, episodeId: String): File? {
-            val dir = File(context.filesDir, "downloads")
-            if (!dir.exists()) return null
-            return dir.listFiles()
-                ?.filter { it.isFile && it.name.startsWith("$episodeId.") }
-                ?.maxByOrNull { it.length() }
+            if (episodeId.isBlank()) return null
+            return listOf("downloads", "local")
+                .map { File(context.filesDir, it) }
+                .flatMap { dir ->
+                    dir.listFiles()
+                        ?.filter { it.isFile && it.name.startsWith("$episodeId.") }
+                        .orEmpty()
+                }
+                .maxByOrNull { it.length() }
         }
     }
 
@@ -135,6 +142,12 @@ class AsrService : Service() {
     private var currentEpisodeId: String? = null
     private var lastNotifUpdate = 0L
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * 第几次开工。取消/重开会 +1，老任务往后再写状态一律丢弃，
+     * 免得一次点击引起的两个任务互相盖状态（表现就是界面上什么都没发生）。
+     */
+    private var runToken = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -146,7 +159,9 @@ class AsrService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
+                runToken++
                 job?.cancel()
+                job = null
                 _state.value = _state.value?.copy(phase = AsrPhase.IDLE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -154,26 +169,38 @@ class AsrService : Service() {
             ACTION_START -> {
                 val episodeId = intent.getStringExtra(EXTRA_EPISODE_ID).orEmpty()
                 if (episodeId.isBlank()) return START_NOT_STICKY
-                // 已在跑同一集：重复点开始直接忽略，不要开第二个 recognizer 抢内存。
-                if (isRunning(episodeId)) return START_NOT_STICKY
+                // 上一个任务还活着（哪怕还停在“准备中”）：再点就忽略，绝不并发跑两份。
+                // 解压模型那段是阻塞调用，取消不了；并发跑只会把同一个目录写坏、还更慢。
+                if (job?.isActive == true) {
+                    android.util.Log.i("MoCastAsr", "已在跑，忽略重复开始 ep=$episodeId")
+                    return START_NOT_STICKY
+                }
                 job?.cancel()
+                val token = ++runToken
                 currentEpisodeId = episodeId
+                // 先把状态抛出去：点完立刻能看见「正在准备识别…」，不再像点了没反应。
+                _state.value = AsrJobState(episodeId, AsrPhase.PREPARING)
                 startForegroundCompat(buildNotification("正在准备识别…", 0f, indeterminate = true))
-                job = serviceScope.launch { runJob(episodeId) }
+                job = serviceScope.launch { runJob(episodeId, token) }
             }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun runJob(episodeId: String) {
+    /** 只有当前任务有权写状态；被取消/被后来者顶掉的老任务写完也丢掉。 */
+    private fun publish(token: Int, state: AsrJobState) {
+        if (token == runToken) _state.value = state
+    }
+
+    private suspend fun runJob(episodeId: String, token: Int) {
         val store = store
         if (store == null) {
-            fail(episodeId, "字幕存储还没准备好，重启 App 再试一次")
+            fail(token, episodeId, "字幕存储还没准备好，重启 App 再试一次")
             return
         }
         val audioFile = resolveAudioFile(this, episodeId)
         if (audioFile == null || !audioFile.exists()) {
-            fail(episodeId, "本地音频还没下载好，先下载这一集再生成字幕")
+            fail(token, episodeId, "找不到这一集的本地音频文件，先下载或重新导入一次再生成字幕")
             return
         }
         // 设置每次现读（用户可能在跑的过程中去设置里换了模型档位，以开工瞬间为准）。
@@ -185,22 +212,27 @@ class AsrService : Service() {
             .apply { acquire(WAKELOCK_TIMEOUT_MS) }
         this.wakeLock = wakeLock
         try {
-            _state.value = AsrJobState(episodeId, AsrPhase.DOWNLOADING_MODEL, downloadProgress = 0f)
+            publish(token, AsrJobState(episodeId, AsrPhase.DOWNLOADING_MODEL, downloadProgress = 0f))
             val modelFiles = modelManager.ensureModel(model, settings.asrWifiOnly) { p ->
-                // p == -1f 表示下载完成、正在解压；UI 用“正在解压模型…”文案。
-                _state.value = AsrJobState(
-                    episodeId, AsrPhase.DOWNLOADING_MODEL, downloadProgress = p.coerceIn(0f, 1f)
+                // p < 0 表示下载完成、正在解压：解压没有百分比，给 -1 让界面换成“解压中”文案。
+                publish(
+                    token,
+                    AsrJobState(
+                        episodeId, AsrPhase.DOWNLOADING_MODEL,
+                        downloadProgress = if (p < 0f) -1f else p.coerceIn(0f, 1f)
+                    )
                 )
-                updateNotificationThrottled(
-                    if (p < 0f || p >= 1f) "正在解压模型…" else "正在下载模型 ${(p * 100).toInt()}%",
-                    p.coerceIn(0f, 1f)
-                )
+                if (p < 0f) {
+                    updateNotificationThrottled("正在解压模型…", 0f)
+                } else {
+                    updateNotificationThrottled("正在下载模型 ${(p * 100).toInt()}%", p)
+                }
             }
             // 断点：已有段的最大 endMs；没有缓存就是从头跑。
             val cached = runCatching { store.loadAsrTranscript(episodeId) }.getOrNull().orEmpty()
             val resumeFromMs = cached.maxOfOrNull { it.endMs } ?: 0L
             val doneCues = cached.sortedBy { it.startMs }.toMutableList()
-            _state.value = AsrJobState(episodeId, AsrPhase.RUNNING, doneMs = resumeFromMs)
+            publish(token, AsrJobState(episodeId, AsrPhase.RUNNING, doneMs = resumeFromMs))
             val engine = SherpaAsrEngine(modelFiles)
             try {
                 engine.transcribe(
@@ -208,7 +240,7 @@ class AsrService : Service() {
                     language = "auto",
                     resumeFromMs = resumeFromMs,
                     onProgress = { doneMs, totalMs ->
-                        _state.value = AsrJobState(episodeId, AsrPhase.RUNNING, doneMs, totalMs)
+                        publish(token, AsrJobState(episodeId, AsrPhase.RUNNING, doneMs, totalMs))
                         val progress = if (totalMs > 0) doneMs.toFloat() / totalMs else 0f
                         updateNotificationThrottled("正在生成字幕…", progress)
                     },
@@ -224,32 +256,31 @@ class AsrService : Service() {
                 engine.release()
             }
             if (doneCues.isEmpty()) {
-                fail(episodeId, "这一集没识别出有效语音（可能全是音乐或静音）")
+                fail(token, episodeId, "这一集没识别出有效语音（可能全是音乐或静音）")
                 return
             }
             runCatching { store.saveAsrTranscript(episodeId, model.key, "auto", doneCues.toList()) }
             val totalMs = doneCues.maxOf { it.endMs }
-            _state.value = AsrJobState(episodeId, AsrPhase.DONE, doneMs = totalMs, totalMs = totalMs)
+            publish(token, AsrJobState(episodeId, AsrPhase.DONE, doneMs = totalMs, totalMs = totalMs))
             updateNotification("字幕生成完了", 1f)
         } catch (e: CancellationException) {
             // 用户点了取消：不算错，状态回 IDLE，Service 停掉；已落盘的段就是下次的断点。
-            _state.value = _state.value?.copy(phase = AsrPhase.IDLE)
+            if (token == runToken) _state.value = AsrJobState(episodeId, AsrPhase.IDLE)
             throw e
         } catch (e: AsrException) {
-            fail(episodeId, e.message ?: "识别失败，请重试")
+            fail(token, episodeId, e.message ?: "识别失败，请重试")
         } catch (e: Exception) {
-            fail(episodeId, "识别失败：${e.message ?: "未知错误"}，请重试")
+            fail(token, episodeId, "识别失败：${e.message ?: "未知错误"}，请重试")
         } finally {
             runCatching { wakeLock.release() }
             this.wakeLock = null
-            stopSelf()
+            if (token == runToken) stopSelf()
         }
     }
 
-    private fun fail(episodeId: String, message: String) {
-        _state.value = AsrJobState(episodeId, AsrPhase.ERROR, error = message)
+    private fun fail(token: Int, episodeId: String, message: String) {
+        publish(token, AsrJobState(episodeId, AsrPhase.ERROR, error = message))
         updateNotification("字幕生成失败", 0f)
-        stopSelf()
     }
 
     // ---- 通知栏 ----
@@ -331,3 +362,4 @@ class AsrService : Service() {
         super.onDestroy()
     }
 }
+

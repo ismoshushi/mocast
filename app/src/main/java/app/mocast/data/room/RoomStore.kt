@@ -126,6 +126,29 @@ class RoomStore : AsrTranscriptStore {
         db.episodeDao().getByShow(showId).map { it.toEpisode() }
     }
 
+    /**
+     * 增量合并某档节目的单集（订阅刷新用）。
+     *
+     * 只 upsert 本次拿到的：新集插入、已有集更新元数据（标题/时长/音频地址可能变），
+     * **源里没返回的历史单集原样保留**，所以已听、进度、下载入口都不会跟着消失。
+     * 已听标记仍按 episodeId 贴回，避免刷新把用户标的已听冲掉。
+     */
+    fun mergeEpisodes(showId: String, episodes: List<Episode>) = io {
+        val playedById: Map<String, Pair<Boolean, Long>> =
+            db.episodeDao().getByShow(showId).associate { it.id to (it.played to it.playedAt) }
+        val entities = episodes
+            .filter { it.id.isNotBlank() }
+            .map { episode ->
+                val saved = playedById[episode.id]
+                val merged = if (saved != null) episode.copy(played = saved.first, playedAt = saved.second) else episode
+                EpisodeEntity.from(merged.copy(showId = showId))
+            }
+        if (entities.isNotEmpty()) db.episodeDao().mergeForShow(showId, entities)
+    }
+
+    /** 某档节目库里现在有多少集（刷新时判断源是不是异常变短）。 */
+    fun countEpisodes(showId: String): Int = io { db.episodeDao().countByShow(showId) }
+
     /** 单集按 id 取一行（下载完成钩子判断该集有无官方字幕用），无记录返回 null。 */
     fun getEpisode(episodeId: String): Episode? = io {
         db.episodeDao().getById(episodeId)?.toEpisode()
@@ -308,6 +331,11 @@ class RoomStore : AsrTranscriptStore {
 
     fun removeAsrTranscript(episodeId: String) = io {
         db.asrTranscriptDao().deleteByEpisode(episodeId)
+    }
+
+    /** 已经有 AI 字幕的集 id 集合（节目页判断哪些集显示「清除 AI 字幕」）。 */
+    fun asrEpisodeIds(): Set<String> = io {
+        db.asrTranscriptDao().allEpisodeIds().toSet()
     }
 
     // ------------------------------------------------------------------

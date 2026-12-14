@@ -1,12 +1,18 @@
 package app.mocast.play
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import app.mocast.asr.AsrService
+import app.mocast.data.Episode
 import app.mocast.data.room.RoomStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,13 +22,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * 播放服务只管放音；0.4.7 起顺手把「听到哪」写进 Room。
+ * 播放服务放音，并且管「播完干什么」：自动接下一集、睡觉定时、标已听。
  *
- * 以前进度由界面层的 500ms 轮询保存，界面进程一死（切后台被回收、直接上划清掉）
- * 就没人写了，下次进来只能从头放。播放服务活得比界面久，进度放这里最稳：
- * 播放中每 10 秒落一次，暂停/被清掉/服务销毁各补一次。
+ * 这些以前在界面层（AppViewModel），界面一销毁任务就没了——通勤路上停在半路、
+ * 睡前定时到点不暂停、播完不接下一集，都是这么来的。服务活得比界面久，
+ * 所以收尾逻辑放这里，界面只负责显示和发指令。
+ *
+ * 进度也在这里落库：播放中每 10 秒一次，暂停/被清掉/服务销毁各补一次。
  */
 class PlaybackService : MediaSessionService() {
 
@@ -36,6 +45,12 @@ class PlaybackService : MediaSessionService() {
     /** 收听统计：未落库的毫秒零头 + 上一次累加的墙钟时间（elapsedRealtime）。 */
     private var listenPendingMs = 0L
     private var listenLastAt = 0L
+    /** 这一集是什么时候换上来、换上之后有没有真的播起来（判断「一点就完」用）。 */
+    private var itemSetAt = 0L
+    private var playedSinceItemSet = false
+    /** 睡眠定时：倒计时任务；「播完本集停」用 sleepEndOfEpisode 标记。 */
+    private var sleepJob: Job? = null
+    private var sleepEndOfEpisode = false
 
     override fun onCreate() {
         super.onCreate()
@@ -52,6 +67,7 @@ class PlaybackService : MediaSessionService() {
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
+                    playedSinceItemSet = true
                     listenLastAt = android.os.SystemClock.elapsedRealtime()
                 } else {
                     // 暂停先把不足 10 秒的零头结掉，别丢最后那几秒。
@@ -68,6 +84,12 @@ class PlaybackService : MediaSessionService() {
                 flushListen()
                 listenLastAt = if (exo.isPlaying) android.os.SystemClock.elapsedRealtime() else 0L
                 persistProgress()
+                itemSetAt = System.currentTimeMillis()
+                playedSinceItemSet = exo.isPlaying
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) handleEnded()
             }
         })
         player = exo
@@ -100,6 +122,111 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+
+    /**
+     * 播完这一集之后怎么办：
+     * - 「播完本集停」：只暂停，清掉标记；
+     * - 刚换上来、还没真正播过就到结尾：是进度贴着文件末尾（或文件放不出来），重头播，不接下一集；
+     * - 正常听完：标已听，队列有货接队首，否则接同一节目的下一集（只接有本地文件或直链的集）。
+     *
+     * 全程在主线程；查库切 IO，回到主线程再动 ExoPlayer。
+     */
+    private fun handleEnded() {
+        val exo = player ?: return
+        val currentId = exo.currentMediaItem?.mediaId ?: return
+        if (sleepEndOfEpisode) {
+            sleepEndOfEpisode = false
+            exo.pause()
+            saveNow()
+            return
+        }
+        if (!playedSinceItemSet && System.currentTimeMillis() - itemSetAt < STALE_END_WINDOW_MS) {
+            exo.seekTo(0)
+            exo.play()
+            playedSinceItemSet = true
+            return
+        }
+        scope.launch {
+            runCatching { store.setPlayed(currentId, true) }
+            val next = withContext(Dispatchers.IO) { pickNext(currentId) }
+            if (next != null) playEpisode(next) else saveNow()
+        }
+    }
+
+    /** 队首优先，其次同一节目里紧挨着的下一集；都没有返回 null。 */
+    private fun pickNext(currentId: String): Episode? {
+        val queued = runCatching { store.listQueue() }.getOrDefault(emptyList())
+            .firstOrNull { it.id != currentId }
+        if (queued != null) {
+            runCatching { store.removeFromQueue(queued.id) }
+            return queued
+        }
+        val current = runCatching { store.getEpisode(currentId) }.getOrNull() ?: return null
+        val episodes = runCatching { store.loadEpisodes(current.showId) }.getOrDefault(emptyList())
+        val index = episodes.indexOfFirst { it.id == currentId }
+        if (index < 0) return null
+        return episodes.drop(index + 1).firstOrNull { playable(it) }
+    }
+
+    /** 能放才接：有本地文件（下载的或导入的副本）或至少有直链。 */
+    private fun playable(episode: Episode): Boolean =
+        AsrService.resolveAudioFile(this, episode.id) != null || episode.audioUrl.isNotBlank()
+
+    /** 在服务里换集：优先本地文件，没有就直链；进度从 0 起。 */
+    private fun playEpisode(episode: Episode) {
+        val exo = player ?: return
+        val local = AsrService.resolveAudioFile(this, episode.id)
+        val uri = local?.let { Uri.fromFile(it) } ?: Uri.parse(episode.audioUrl)
+        val artist = runCatching { store.listShows().firstOrNull { it.id == episode.showId }?.title }
+            .getOrNull().orEmpty()
+        val art = episode.artwork
+        val metadata = MediaMetadata.Builder()
+            .setTitle(episode.title)
+            .setArtist(artist)
+            .apply { if (art.startsWith("http")) setArtworkUri(Uri.parse(art)) }
+            .build()
+        val item = MediaItem.Builder()
+            .setMediaId(episode.id)
+            .setUri(uri)
+            .setMediaMetadata(metadata)
+            .build()
+        exo.setMediaItem(item, 0L)
+        exo.prepare()
+        exo.play()
+        itemSetAt = System.currentTimeMillis()
+        playedSinceItemSet = false
+    }
+
+    /** 睡眠定时：到点暂停并落进度。界面销毁也照样执行。 */
+    private fun startSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) return
+        sleepEndOfEpisode = false
+        sleepJob = scope.launch {
+            delay(minutes * 60_000L)
+            player?.pause()
+            saveNow()
+        }
+    }
+
+    private fun cancelSleepTimer() {
+        sleepJob?.cancel()
+        sleepJob = null
+        sleepEndOfEpisode = false
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_SET_SLEEP -> startSleepTimer(intent.getIntExtra(EXTRA_MINUTES, 0))
+            ACTION_CANCEL_SLEEP -> cancelSleepTimer()
+            ACTION_SLEEP_END_OF_EPISODE -> {
+                sleepJob?.cancel()
+                sleepJob = null
+                sleepEndOfEpisode = true
+            }
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         saveNow()
@@ -143,7 +270,39 @@ class PlaybackService : MediaSessionService() {
         runCatching { store.saveProgress(snap.first, snap.second) }
     }
 
-    private companion object {
-        const val PROGRESS_INTERVAL_MS = 10_000L
+    companion object {
+        private const val PROGRESS_INTERVAL_MS = 10_000L
+        /** 换上来 3 秒内就 ENDED 且没真播过：判定为进度越界，重头播而不是接下一集。 */
+        private const val STALE_END_WINDOW_MS = 3_000L
+        private const val ACTION_SET_SLEEP = "app.mocast.action.SET_SLEEP"
+        private const val ACTION_CANCEL_SLEEP = "app.mocast.action.CANCEL_SLEEP"
+        private const val ACTION_SLEEP_END_OF_EPISODE = "app.mocast.action.SLEEP_END_OF_EPISODE"
+        private const val EXTRA_MINUTES = "minutes"
+
+        /** 界面下发睡眠定时（分钟）；0 或负数等于取消。 */
+        fun setSleep(context: Context, minutes: Int) {
+            runCatching {
+                context.startService(
+                    Intent(context, PlaybackService::class.java)
+                        .setAction(ACTION_SET_SLEEP)
+                        .putExtra(EXTRA_MINUTES, minutes)
+                )
+            }
+        }
+
+        fun cancelSleep(context: Context) {
+            runCatching {
+                context.startService(Intent(context, PlaybackService::class.java).setAction(ACTION_CANCEL_SLEEP))
+            }
+        }
+
+        /** 「播完本集停」：服务里只打标记，播到集尾时暂停。 */
+        fun sleepAtEndOfEpisode(context: Context) {
+            runCatching {
+                context.startService(
+                    Intent(context, PlaybackService::class.java).setAction(ACTION_SLEEP_END_OF_EPISODE)
+                )
+            }
+        }
     }
 }

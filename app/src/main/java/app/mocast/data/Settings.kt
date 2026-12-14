@@ -220,8 +220,27 @@ class SettingsStore(context: Context) {
         prefs.edit().putInt(KEY_SKIP_UPDATE, code).apply()
     }
 
+    /**
+     * 这一集的 AI 字幕整集跑完时识别到了哪（毫秒）。0 = 没有跑完过。
+     *
+     * 光看字幕最后一句到哪判断「跑完没」不靠谱：集尾常见十几秒音乐/静音，
+     * 识别到最后一句就停了，会一直被当成「还没转写」，反复提示接着生成。
+     * 所以由播放服务在正常跑完时记一笔，读字幕时以它为准。
+     */
+    fun asrFinishedAt(episodeId: String): Long =
+        prefs.getLong("${KEY_ASR_DONE_PREFIX}$episodeId", 0L)
+
+    fun markAsrFinished(episodeId: String, analyzedMs: Long) {
+        prefs.edit().putLong("${KEY_ASR_DONE_PREFIX}$episodeId", analyzedMs).apply()
+    }
+
+    fun clearAsrFinished(episodeId: String) {
+        prefs.edit().remove("${KEY_ASR_DONE_PREFIX}$episodeId").apply()
+    }
+
     companion object {
         private const val KEY_SKIP_UPDATE = "skippedUpdateCode"
+        private const val KEY_ASR_DONE_PREFIX = "asrDoneAt_"
         private const val KEY_BASE = "baseUrl"
         private const val KEY_KEY = "apiKey"
         private const val KEY_MODEL = "model"

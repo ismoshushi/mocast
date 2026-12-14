@@ -185,6 +185,7 @@ fun AppRoot(vm: AppViewModel) {
                     onTogglePlayed = vm::togglePlayed,
                     onToggleUnplayedOnly = vm::toggleUnplayedOnly,
                     onDeleteEpisode = vm::deleteLocalEpisode,
+                    onClearAsr = { episode -> vm.clearAsr(episode.id) },
                     showMiniPlayer = showMiniPlayer
                 )
 
@@ -205,6 +206,7 @@ fun AppRoot(vm: AppViewModel) {
                     onDeleteDownload = { state.currentEpisode?.let { vm.deleteDownload(it.id) } },
                     onStartAsr = vm::startAsr,
                     onCancelAsr = vm::cancelAsr,
+                    onRegenerateAsr = { state.currentEpisode?.let { vm.clearAsr(it.id, restart = true) } },
                     onSleepMinutes = vm::setSleepMinutes,
                     onSleepEndOfEpisode = vm::setSleepEndOfEpisode,
                     onCancelSleep = vm::cancelSleep,

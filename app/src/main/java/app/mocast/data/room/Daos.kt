@@ -103,6 +103,16 @@ interface EpisodeDao {
         deleteByShow(showId)
         upsertAll(episodes)
     }
+
+    /**
+     * 增量合并某档节目的单集：新的写入、已有的更新，本次没给的保留。
+     *
+     * 订阅刷新走这条——源里少返回几集（下架、翻页变短）不能把历史单集连带已听记录抹掉。
+     */
+    @Transaction
+    suspend fun mergeForShow(showId: String, episodes: List<EpisodeEntity>) {
+        upsertAll(episodes)
+    }
 }
 
 /** countUnplayedByShow 的行：showId + 该节目未听数。 */
@@ -235,6 +245,10 @@ interface AsrTranscriptDao {
 
     @Query("SELECT COUNT(*) FROM asr_transcripts")
     suspend fun count(): Int
+
+    /** 已经有 AI 字幕的集 id 全集（节目页一次性取回，标记哪些集可以清）。 */
+    @Query("SELECT episodeId FROM asr_transcripts")
+    suspend fun allEpisodeIds(): List<String>
 }
 
 

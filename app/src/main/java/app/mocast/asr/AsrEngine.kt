@@ -57,7 +57,7 @@ enum class AsrModel(
 enum class TranscriptSource { OFFICIAL, ASR, NONE }
 
 /** ASR 任务在前台 Service 里的阶段，供 ViewModel / PlayerScreen 展示。 */
-enum class AsrPhase { IDLE, DOWNLOADING_MODEL, RUNNING, DONE, ERROR }
+enum class AsrPhase { IDLE, PREPARING, DOWNLOADING_MODEL, RUNNING, DONE, ERROR }
 
 data class AsrJobState(
     val episodeId: String,
@@ -65,7 +65,7 @@ data class AsrJobState(
     /** 已识别完的音频位置（毫秒）。 */
     val doneMs: Long = 0L,
     val totalMs: Long = 0L,
-    /** 模型下载进度 0..1，仅 DOWNLOADING_MODEL 阶段有意义。 */
+    /** 模型下载进度 0..1；-1 表示下载已完成、正在解压。仅 DOWNLOADING_MODEL 阶段有意义。 */
     val downloadProgress: Float = 0f,
     val error: String? = null
 )

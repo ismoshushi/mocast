@@ -68,6 +68,8 @@ fun ShowScreen(
     onToggleUnplayedOnly: () -> Unit,
     // 「本地文件」这个虚拟节目才给单集删除（删的是列表条目，不动手机上的原文件）。
     onDeleteEpisode: (Episode) -> Unit = {},
+    // 「⋮」菜单里的「清除 AI 字幕」：删这集的机器字幕，不动音频。
+    onClearAsr: (Episode) -> Unit = {},
     showMiniPlayer: Boolean = false
 ) {
     val show = state.currentShow ?: return
@@ -75,6 +77,7 @@ fun ShowScreen(
     val unplayedCount = state.episodes.count { !it.played }
     val visibleEpisodes = if (state.showUnplayedOnly) state.episodes.filter { !it.played } else state.episodes
     var pendingDelete by remember { mutableStateOf<Episode?>(null) }
+    var pendingClearAsr by remember { mutableStateOf<Episode?>(null) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -208,10 +211,34 @@ fun ShowScreen(
                     onEnqueue = { onEnqueue(episode) },
                     onTogglePlayed = { onTogglePlayed(episode) },
                     deletable = localShow,
-                    onDeleteEpisode = { pendingDelete = episode }
+                    onDeleteEpisode = { pendingDelete = episode },
+                    hasAsr = state.asrEpisodeIds.contains(episode.id),
+                    onClearAsr = { pendingClearAsr = episode }
                 )
             }
         }
+    }
+
+    pendingClearAsr?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingClearAsr = null },
+            title = { Text("清除 AI 字幕") },
+            text = {
+                Text(
+                    "删掉《${target.title}》已经生成的 AI 字幕和译文，音频文件不受影响。" +
+                        "下次在播放页点「生成 AI 字幕」就会从头重识别。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onClearAsr(target)
+                    pendingClearAsr = null
+                }) { Text("清除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingClearAsr = null }) { Text("取消") }
+            }
+        )
     }
 
     pendingDelete?.let { target ->
@@ -260,7 +287,9 @@ private fun EpisodeRow(
     onEnqueue: () -> Unit,
     onTogglePlayed: () -> Unit,
     deletable: Boolean = false,
-    onDeleteEpisode: () -> Unit = {}
+    onDeleteEpisode: () -> Unit = {},
+    hasAsr: Boolean = false,
+    onClearAsr: () -> Unit = {}
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
@@ -390,6 +419,13 @@ private fun EpisodeRow(
                         text = { Text(if (episode.played) "标为未听" else "标为已听") },
                         onClick = { menuOpen = false; onTogglePlayed() }
                     )
+                    // 只有跑过 AI 字幕的集才给这一项；官方字幕不归这里管，删了也没用。
+                    if (hasAsr) {
+                        DropdownMenuItem(
+                            text = { Text("清除 AI 字幕") },
+                            onClick = { menuOpen = false; onClearAsr() }
+                        )
+                    }
                     if (deletable) {
                         DropdownMenuItem(
                             text = { Text("从列表删除", color = MaterialTheme.colorScheme.error) },

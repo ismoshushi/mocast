@@ -128,6 +128,8 @@ fun PlayerScreen(
     onDeleteDownload: () -> Unit,
     onStartAsr: () -> Unit,
     onCancelAsr: () -> Unit,
+    /** 删掉这集的 AI 字幕、清旧译文，然后从头重识别（确认框由本页弹）。 */
+    onRegenerateAsr: () -> Unit = {},
     onSleepMinutes: (Int) -> Unit,
     onSleepEndOfEpisode: () -> Unit,
     onCancelSleep: () -> Unit,
@@ -159,6 +161,8 @@ fun PlayerScreen(
     // 倍速 / 睡眠选项弹窗：浏览器式的“点一下才弹”，不占页面高度。
     var speedSheet by remember { mutableStateOf(false) }
     var sleepSheet by remember { mutableStateOf(false) }
+    // 「重做 AI 字幕」确认框：删旧的再重跑，误点一下就是整集白跑，必须确认一次。
+    var confirmRegenerateAsr by remember { mutableStateOf(false) }
     // 总结面板：输入框内容按集重置，默认带上次用过的那句要求。
     var summarySheet by remember { mutableStateOf(false) }
     var summaryInput by remember(state.currentEpisode?.id) { mutableStateOf(state.summaryPrompt) }
@@ -580,6 +584,31 @@ fun PlayerScreen(
                 )
             }
 
+            // 重做 AI 字幕：说清楚代价（整集要重跑一遍），再动手。
+            if (confirmRegenerateAsr) {
+                val hasTranslation = state.translated.any { it.isNotBlank() }
+                AlertDialog(
+                    onDismissRequest = { confirmRegenerateAsr = false },
+                    title = { Text("重做 AI 字幕") },
+                    text = {
+                        Text(
+                            "删掉这集已有的 AI 字幕" +
+                                (if (hasTranslation) "和译文" else "") +
+                                "，用当前模型从头重识别一遍。识别过的部分不会再续跑，整集耗时和第一次一样。"
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmRegenerateAsr = false
+                            onRegenerateAsr()
+                        }) { Text("重做") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmRegenerateAsr = false }) { Text("取消") }
+                    }
+                )
+            }
+
             // 总结弹窗：可以写自己的要求（例如“只讲结论”“挑刺”），点一下后台整理。
             if (summarySheet) {
                 AlertDialog(
@@ -787,8 +816,97 @@ fun PlayerScreen(
                             summarySheet = true
                         }
                     ) { Text("总结") }
+                    // AI 字幕跑完之后错句改不动（识别只会断点续跑）；给一个重做入口，
+                    // 确认后删库里的旧字幕、清旧译文，再从 0 重识别。
+                    if (state.transcriptSource == TranscriptSource.ASR &&
+                        state.asrPhase != AsrPhase.RUNNING &&
+                        state.asrPhase != AsrPhase.DOWNLOADING_MODEL
+                    ) {
+                        CompactTextButton(onClick = { confirmRegenerateAsr = true }) {
+                            Text("重做")
+                        }
+                    }
                 } else {
                     Spacer(Modifier.weight(1f))
+                }
+            }
+
+            // 识别挂在别的集上（典型场景：这集播完自动接了下一集，老那集还在转写）：
+            // 上面一条细进度，随时能取消，不至于「点了没反应」。
+            if (state.asrRunningEpisodeId.isNotBlank() &&
+                state.asrRunningEpisodeId != state.currentEpisode?.id
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "正在给《${state.asrRunningTitle.ifBlank { "另一集" }}》生成 AI 字幕" +
+                                " · ${(state.asrRunningProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onCancelAsr) {
+                            Text("取消", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            // 当前这集正在识别：续跑时字幕里已经有一半内容，Empty 分支里那条进度根本看不见，
+            // 用户会以为点了没反应。这里单独给一条，带百分比和已识别到的位置。
+            val localAsrBusy = state.asrPhase == AsrPhase.PREPARING ||
+                state.asrPhase == AsrPhase.RUNNING ||
+                state.asrPhase == AsrPhase.DOWNLOADING_MODEL
+            if (localAsrBusy && state.cues.isNotEmpty() &&
+                state.asrRunningEpisodeId.isNotBlank() &&
+                state.asrRunningEpisodeId == state.currentEpisode?.id
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            when (state.asrPhase) {
+                                AsrPhase.PREPARING -> "正在准备识别…"
+                                AsrPhase.DOWNLOADING_MODEL ->
+                                    if (state.asrExtracting) "模型下载完了，正在解压…"
+                                    else "正在下载识别模型… ${(state.asrProgress * 100).toInt()}%"
+                                else -> buildString {
+                                    append("正在生成 AI 字幕… ${(state.asrProgress * 100).toInt()}%")
+                                    if (state.asrAnalyzedMs > 0) {
+                                        append(" · 已到 ${formatTime(state.asrAnalyzedMs)}")
+                                        if (state.asrTotalMs > 0) append(" / ${formatTime(state.asrTotalMs)}")
+                                    }
+                                }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onCancelAsr) {
+                            Text("取消", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
 
@@ -796,7 +914,7 @@ fun PlayerScreen(
             if (state.transcriptStatus == TranscriptStatus.Ready &&
                 state.transcriptSource == TranscriptSource.ASR &&
                 !state.asrComplete && state.asrTotalMs > 0 &&
-                state.asrPhase != AsrPhase.RUNNING
+                !localAsrBusy
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -823,28 +941,7 @@ fun PlayerScreen(
                 }
             }
 
-            // 整集翻译费用预估：只在「还没译文」时给一眼，翻过了就该让位给字幕。
-            val estimate = state.translationEstimate
-            if (state.transcriptStatus == TranscriptStatus.Ready &&
-                estimate != null && state.translationDone == 0
-            ) {
-                Text(
-                    if (estimate.unknownPrice) {
-                        "预估 ${estimate.totalTokens} tokens · ${estimate.priceNote}"
-                    } else {
-                        val cost = estimate.costUsd ?: 0.0
-                        val costText = if (cost < 0.01) "约 \$${"%.4f".format(cost)}" else "约 \$${"%.2f".format(cost)}"
-                        "预估 ${estimate.totalTokens} tokens · $costText（${estimate.model}）"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp)
-                )
-            }
+            // 翻译费用预估先不显示：单价表没覆盖到的模型给不出有意义的价格，占一行反而碍眼。
 
             // 生词本：收词结果提示（点一下关掉）
             state.wordCollectHint?.let { hint ->
@@ -885,6 +982,11 @@ fun PlayerScreen(
                             if (state.transcriptStatus == TranscriptStatus.Empty) {
                                 Spacer(Modifier.height(16.dp))
                                 when (state.asrPhase) {
+                                    AsrPhase.PREPARING -> {
+                                        Text("正在准备识别…", style = MaterialTheme.typography.bodySmall)
+                                        Spacer(Modifier.height(8.dp))
+                                        TextButton(onClick = onCancelAsr) { Text("取消") }
+                                    }
                                     AsrPhase.RUNNING -> {
                                         Text(
                                             "正在生成 AI 字幕… ${(state.asrProgress * 100).toInt()}%",
@@ -895,7 +997,8 @@ fun PlayerScreen(
                                     }
                                     AsrPhase.DOWNLOADING_MODEL -> {
                                         Text(
-                                            "正在下载识别模型… ${(state.asrProgress * 100).toInt()}%",
+                                            if (state.asrExtracting) "模型下载完了，正在解压…（第一次要一两分钟）"
+                                            else "正在下载识别模型… ${(state.asrProgress * 100).toInt()}%",
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                         Spacer(Modifier.height(8.dp))

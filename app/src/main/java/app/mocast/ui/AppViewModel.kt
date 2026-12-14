@@ -218,12 +218,25 @@ data class UiState(
     // 0.4.0 ASR：当前集的识别阶段与进度
     val asrPhase: AsrPhase = AsrPhase.IDLE,
     val asrProgress: Float = 0f,
+    /** 模型下载完了、正在解压（解压没有百分比，界面单独给一句话）。 */
+    val asrExtracting: Boolean = false,
+    /**
+     * 正在跑 AI 字幕的那一集（不管界面现在看的是哪集）。
+     * 播完自动接下一集之后，界面已经换成新的一集了，但识别还在老那一集上跑；
+     * 没有这两个字段，用户就完全看不到进度、也点不到取消。
+     */
+    val asrRunningEpisodeId: String = "",
+    val asrRunningTitle: String = "",
+    /** 那条任务的进度 0..1（界面在看别的集时，也靠它显示）。 */
+    val asrRunningProgress: Float = 0f,
     val asrError: String? = null,
     val transcriptSource: TranscriptSource = TranscriptSource.NONE,
     /** AI 字幕这次识别到哪了：已识别到 ms / 音频总长 ms / 是否整集都识别完了。 */
     val asrAnalyzedMs: Long = 0L,
     val asrTotalMs: Long = 0L,
     val asrComplete: Boolean = true,
+    /** 已经有 AI 字幕的集（节目页「⋮」菜单据此显示「清除 AI 字幕」）。 */
+    val asrEpisodeIds: Set<String> = emptySet(),
     // 0.4.1 设置页模型管理：哪些档位已下载、各占多少空间、正在下载谁 + 进度。
     val asrReadyModels: Set<String> = emptySet(),
     val asrModelBytes: Map<String, Long> = emptyMap(),
@@ -298,7 +311,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var ticker: Job? = null
     private var translationJob: Job? = null
     private var summaryJob: Job? = null
+    private var transcriptJob: Job? = null
+    private var youtubeJob: Job? = null
+    /** 每次打开单集换一个，异步结果回来先比对，防止把上一集的字幕/流写到这一集上。 */
+    private var playSession: String = ""
     private var lastProgressSave = 0L
+    private var lastAsrCueRefresh = 0L
+    /** 上一次看到的「正在识别」的集，用来在服务停掉时收尾（DONE 帧可能被合掉）。 */
+    private var lastAsrEpisodeId: String? = null
     /** 当前已翻到第几条（分段翻译的队尾），0 表示还没开翻 */
     private var segmentEnd = 0
     /** 睡眠定时：倒计时任务 + 到期时间戳（毫秒 epoch），null=没开。 */
@@ -321,23 +341,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             syncDuration()
-            if (playbackState == Player.STATE_ENDED) {
-                // 睡眠定时“播完本集停”：到集尾只暂停、不接下一首，定时同时清掉。
-                if (_ui.value.sleepEndOfEpisode) {
-                    cancelSleep()
-                    return
-                }
-                // 刚点开、还没真正播过就 ENDED：不是听完，是进度贴着文件末尾（或文件本身放不出来）。
-                // 这种直接接下一集会让用户觉得「点了没反应、跳到别的集」，这里停下来重头播。
-                if (!playedSinceOpen &&
-                    System.currentTimeMillis() - episodeOpenedAt < STALE_END_WINDOW_MS
-                ) {
-                    controller?.seekTo(0)
-                    controller?.play()
-                    return
-                }
-                playNext()
-            }
+            // 播完之后干什么（接下一集 / 睡眠停 / 标已听）已经交给 PlaybackService：
+            // 界面被销毁时那些事也得继续做，所以这里不再自己接管。
         }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -356,6 +361,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             syncDuration()
+            // 服务自己接了下一集：界面得跟上，否则播放页还停在上一起。
+            val id = mediaItem?.mediaId ?: return
+            if (id == _ui.value.currentEpisode?.id) return
+            viewModelScope.launch {
+                val episode = runCatching { repo.getEpisode(id) }.getOrNull() ?: return@launch
+                adoptPlayingEpisode(episode)
+            }
         }
 
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
@@ -435,18 +447,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             AsrService.state.collect { job ->
                 val current = _ui.value.currentEpisode
-                if (job == null || current == null || job.episodeId != current.id) {
-                    _ui.update { it.copy(asrPhase = AsrPhase.IDLE, asrProgress = 0f) }
+                val sameEpisode = current != null && job != null && job.episodeId == current.id
+                // 跑完了要先处理再清状态：DONE 也属于「没在跑」，但字幕得重拉一次。
+                if (job != null && job.phase == AsrPhase.DONE) {
+                    lastAsrEpisodeId = null
+                    // 正常跑完就把「这一集转完了」记下来：集尾那几十秒静音不该算没转写，
+                    // 否则横幅永远挂着「还有 00:32 没转写」，点接着生成只空跑最后一段。
+                    settingsStore.markAsrFinished(job.episodeId, job.doneMs.coerceAtLeast(1L))
+                    // 续跑时 cues 不是空的，以前会被 cues.isEmpty() 挡掉，跑完界面还是半截。
+                    if (sameEpisode) loadTranscript(current!!)
+                    _ui.update {
+                        it.copy(
+                            asrPhase = AsrPhase.IDLE, asrProgress = 0f, asrExtracting = false,
+                            asrRunningEpisodeId = "", asrRunningTitle = "", asrRunningProgress = 0f
+                        )
+                    }
+                    refreshAsrMarks()
                     return@collect
                 }
-                val progress = when (job.phase) {
-                    AsrPhase.DOWNLOADING_MODEL -> job.downloadProgress
-                    AsrPhase.RUNNING -> if (job.totalMs > 0) job.doneMs.toFloat() / job.totalMs else 0f
+                val done = job == null || job.phase == AsrPhase.IDLE
+                // 没在跑就清干净；在跑就照实反映，不管界面现在看的是哪一集
+                // （自动接下一集后，识别还挂在上一集上，界面不能因此装作什么都没发生）。
+                if (done) {
+                    val finishedEpisode = lastAsrEpisodeId
+                    lastAsrEpisodeId = null
+                    if (finishedEpisode != null && finishedEpisode == current?.id) {
+                        // DONE 这一帧可能被 StateFlow 合掉（服务一停就只剩 IDLE），
+                        // 所以回到「没在跑」时再按库里的实际情况补一次：跑满了就当跑完，
+                        // 没跑满就留半截横幅。不靠服务那一帧也能对上。
+                        settleAsrResult(finishedEpisode, current)
+                    }
+                    _ui.update {
+                        it.copy(
+                            asrPhase = AsrPhase.IDLE, asrProgress = 0f,
+                            asrExtracting = false, asrRunningEpisodeId = "", asrRunningTitle = "",
+                            asrRunningProgress = 0f
+                        )
+                    }
+                    return@collect
+                }
+                val jobState = job!!
+                lastAsrEpisodeId = jobState.episodeId
+                val extracting = jobState.phase == AsrPhase.DOWNLOADING_MODEL && jobState.downloadProgress < 0f
+                val progress = when (jobState.phase) {
+                    AsrPhase.DOWNLOADING_MODEL -> if (extracting) 0f else jobState.downloadProgress
+                    AsrPhase.RUNNING -> if (jobState.totalMs > 0) jobState.doneMs.toFloat() / jobState.totalMs else 0f
                     else -> _ui.value.asrProgress
                 }
-                _ui.update { it.copy(asrPhase = job.phase, asrProgress = progress, asrError = job.error) }
-                // 识别完成且当前无字幕时重拉一次（命中刚存进 Room 的 ASR 缓存）。
-                if (job.phase == AsrPhase.DONE && _ui.value.cues.isEmpty()) loadTranscript(current)
+                val title = _ui.value.asrRunningTitle.takeIf { _ui.value.asrRunningEpisodeId == jobState.episodeId }
+                    ?: episodeTitle(jobState.episodeId)
+                _ui.update {
+                    it.copy(
+                        // 不是当前这一集的进度，就不要污染当前集的按钮/百分比。
+                        asrPhase = if (sameEpisode) jobState.phase else AsrPhase.IDLE,
+                        asrProgress = if (sameEpisode) progress else 0f,
+                        asrExtracting = if (sameEpisode) extracting else false,
+                        asrError = if (sameEpisode) jobState.error else null,
+                        asrRunningEpisodeId = jobState.episodeId,
+                        asrRunningTitle = title,
+                        asrRunningProgress = progress
+                    )
+                }
+                // 边跑边长：每 5 秒把已落盘的段拉回来，续跑时能看见字幕在往后走。
+                if (jobState.phase == AsrPhase.RUNNING && sameEpisode) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastAsrCueRefresh > 5_000) {
+                        lastAsrCueRefresh = now
+                        refreshAsrCues(current!!)
+                    }
+                }
             }
         }
         ticker = viewModelScope.launch {
@@ -655,6 +724,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 error = null
             )
         }
+        refreshAsrMarks()
+    }
+
+    /** 拉一遍「哪些集已有 AI 字幕」，节目页菜单用；库里一次查全，不做 N 次查询。 */
+    private fun refreshAsrMarks() {
+        viewModelScope.launch {
+            val ids = withContext(Dispatchers.IO) {
+                runCatching { repo.asrEpisodeIds() }.getOrDefault(emptySet())
+            }
+            _ui.update { it.copy(asrEpisodeIds = ids) }
+        }
     }
 
     /**
@@ -803,22 +883,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()
     }
 
-    /** 启动时清掉打不开的本地条目：老版本存的 content:// 授权过期后就永远播不了，直接移除。 */
+    /**
+     * 启动时检查老版本遗留的 content:// 本地条目。
+     *
+     * 只读一次判断能不能打开，**不删**：外部存储没挂载、文件提供方一时不可用、授权刚过期，
+     * 都可能让这一次读取失败，而删掉会连带清掉进度、队列、下载记录和本机字幕。
+     * 真的播不了时播放器会提示，用户可以在本地列表里手动删这一集。
+     */
     private suspend fun dropUnreadableLocal() {
         val app = getApplication<Application>()
         val episodes = runCatching { repo.episodesOf(FeedRepository.LOCAL_SHOW_ID) }.getOrDefault(emptyList())
-        var removed = 0
         for (ep in episodes) {
             if (!ep.audioUrl.startsWith("content://")) continue
             val ok = runCatching {
                 app.contentResolver.openInputStream(Uri.parse(ep.audioUrl))?.use { it.read() } != null
             }.getOrDefault(false)
-            if (ok) continue
-            runCatching { repo.removeLocalEpisode(ep.id) }
-            removed++
-        }
-        if (removed > 0) {
-            _ui.update { it.copy(shows = repo.shows()) }
+            if (!ok) android.util.Log.w("MoCastLocal", "本地条目暂时打不开，保留不动：${ep.id} ${ep.title}")
         }
     }
 
@@ -878,6 +958,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveProgressAsync()
         translationJob?.cancel()
         summaryJob?.cancel()
+        // 字幕和 YouTube 解析也是异步的，必须一起取消：否则 A 集的结果晚回来会写到 B 集页面上。
+        transcriptJob?.cancel()
+        youtubeJob?.cancel()
+        // 每次打开单集开一个新会话号，异步结果回来时先核对，不是当前会话就丢掉。
+        playSession = episode.id + "#" + System.currentTimeMillis()
         segmentEnd = 0
         markedPlayedEpisodeId = null
         // 从队列里点的单集就是“正在播的”，播了就出队（队列弹窗点播、播完自动接队首都走这里）。
@@ -911,6 +996,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 videoIsHls = false,
                 asrPhase = AsrPhase.IDLE,
                 asrProgress = 0f,
+                asrExtracting = false,
                 asrError = null,
                 transcriptSource = TranscriptSource.NONE,
                 summaryStatus = SummaryStatus.Idle,
@@ -932,9 +1018,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _ui.update { it.copy(busy = true) }
-        viewModelScope.launch {
+        val session = playSession
+        youtubeJob = viewModelScope.launch {
             runCatching { YouTubeStreamResolver.resolve(episode.pageUrl.ifBlank { episode.id }) }
                 .onSuccess { streams ->
+                    // 解析慢、用户已经切到别的集了：这份结果作废，不能绑到当前播放器上。
+                    if (session != playSession) return@onSuccess
                     _ui.update {
                         it.copy(
                             busy = false,
@@ -960,20 +1049,66 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // HLS/DASH 的音轨是 prepare 之后才出现的，绑完再补一次偏好，否则会落到配音轨（中文）。
                     viewModelScope.launch {
                         kotlinx.coroutines.delay(1_200)
-                        applyPreferredAudioLanguage(streams.audioLanguage)
+                        if (session == playSession) applyPreferredAudioLanguage(streams.audioLanguage)
                     }
                     loadTranscript(episode)
                 }
                 .onFailure { e ->
+                    if (session != playSession) return@onFailure
                     _ui.update { it.copy(busy = false, error = friendly(e)) }
                 }
         }
     }
 
+    /**
+     * 播放服务自己接了下一集，界面跟上：换状态、重拉字幕，但**不重绑播放器**（它已经在播了）。
+     * 用户正在别的页面翻东西时不强行跳回播放页，只把"正在播哪一集"更新掉。
+     */
+    private fun adoptPlayingEpisode(episode: Episode) {
+        translationJob?.cancel()
+        summaryJob?.cancel()
+        transcriptJob?.cancel()
+        youtubeJob?.cancel()
+        playSession = episode.id + "#" + System.currentTimeMillis()
+        segmentEnd = 0
+        markedPlayedEpisodeId = null
+        episodeOpenedAt = System.currentTimeMillis()
+        playedSinceOpen = true
+        val show = _ui.value.shows.firstOrNull { it.id == episode.showId }
+        val onPlayer = _ui.value.screen is Screen.Player
+        _ui.update {
+            it.copy(
+                screen = if (onPlayer) Screen.Player(episode.showId, episode.id) else it.screen,
+                currentShow = show,
+                currentEpisode = episode,
+                cues = emptyList(),
+                translated = emptyList(),
+                transcriptStatus = TranscriptStatus.Idle,
+                translationStatus = TranslationStatus.Idle,
+                translationDone = 0,
+                translationTotal = 0,
+                positionMs = 0L,
+                durationMs = episode.durationSec * 1000L,
+                asrPhase = AsrPhase.IDLE,
+                asrProgress = 0f,
+                asrExtracting = false,
+                asrError = null,
+                transcriptSource = TranscriptSource.NONE,
+                summaryStatus = SummaryStatus.Idle,
+                summaryText = "",
+                summaryNote = "",
+                summaryError = null,
+                resolvedVideoUrl = "",
+                resolvedAudioUrl = ""
+            )
+        }
+        loadTranscript(episode)
+        refreshUnplayedCounts()
+    }
+
     // ------------------------------------------------------------------
     // 生词本（0.5 第一批：只做采集，不放页面）
     // ------------------------------------------------------------------
-
     /** 播放页点词片：已收则取消（只删本集释义），未收则收进来。 */
     fun toggleCollectedWord(word: String, pos: String, ipa: String, gloss: String, cueIndex: Int) {
         val state = _ui.value
@@ -1359,9 +1494,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val collected = roomStore.collectedWordsInEpisode(episode.id)
             _ui.update { it.copy(collectedWords = collected, wordCollectHint = null) }
         }
-        viewModelScope.launch {
+        transcriptJob?.cancel()
+        val session = playSession
+        transcriptJob = viewModelScope.launch {
             runCatching { repo.transcriptOf(episode) }
                 .onSuccess { result ->
+                    // 用户已经切走了：这份字幕属于上一集，丢掉。
+                    if (session != playSession) return@onSuccess
                     val settings = _ui.value.settings
                     // AI 字幕是一段一条（10~30 秒一坨），读的时候先把被识别窗口切断的半句拼回来，
                     // 再按句子切，向官方字幕看齐；已经一句一条的原样保留（幂等）。
@@ -1381,7 +1520,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.IO) { asrAudioDurationMs(episode) }
                     } else 0L
                     val complete = result.source != TranscriptSource.ASR ||
-                        total <= 0L || analyzed >= total - 30_000L
+                        total <= 0L ||
+                        // 正常跑完由服务记过一笔：集尾那几十秒静音不该算“没转写完”。
+                        settingsStore.asrFinishedAt(episode.id) > 0L ||
+                        analyzed >= total - 30_000L
                     // 译文缓存：按条数 / 原文两层对齐（见 TranslationAlign），
                     // 切句规则变过也能尽量复用；v1 旧缓存对不上就不再硬摊，提示重翻。
                     val cachedLines = translationCache.loadLines(episode.id, settings.translationVariant)
@@ -1395,7 +1537,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             asrAnalyzedMs = analyzed,
                             asrTotalMs = total,
                             asrComplete = complete,
-                            transcriptStatus = if (cues.isEmpty()) TranscriptStatus.Empty else TranscriptStatus.Ready,
+                            transcriptStatus = when {
+                                cues.isNotEmpty() -> TranscriptStatus.Ready
+                                // 官方字幕这次没拉下来 ≠ 这一集没字幕：提示重试，别让用户白跑一次 AI 识别。
+                                result.failed -> TranscriptStatus.Error
+                                else -> TranscriptStatus.Empty
+                            },
                             translated = if (translationOk) translated else emptyList(),
                             translationStatus = if (translationOk) TranslationStatus.Ready else TranslationStatus.Idle,
                             translationDone = if (translationOk) translated.count { line -> line.isNotBlank() } else 0,
@@ -1407,6 +1554,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure { e ->
+                    if (session != playSession) return@onFailure
                     _ui.update { it.copy(transcriptStatus = TranscriptStatus.Error, error = friendly(e)) }
                 }
         }
@@ -1942,27 +2090,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearTestResult() = _ui.update { it.copy(testResult = null, testOk = null) }
 
-    private fun playNext() {
-        val current = _ui.value.currentEpisode ?: return
-        // 播完先标已听（STATE_ENDED 时进度已到 100%，不依赖 95% 轮询）。
-        markPlayedInternal(current.id)
-        // 1. 队列优先：队首就是下一首，出队后直接播。
-        val queued = _ui.value.queue.firstOrNull()
-        if (queued != null) {
-            removeFromQueue(queued.id)
-            openEpisode(queued)
-            return
-        }
-        // 2. 队列空了，按原逻辑自动接同一节目下一集。
-        val episodes = _ui.value.episodes
-        val index = episodes.indexOfFirst { it.id == current.id }
-        if (index < 0) return
-        // YouTube 单集 audioUrl 为空，但 openEpisode 会现场解析流，所以也算可播。
-        val isYouTube = _ui.value.currentShow?.source == FeedResolver.SOURCE_YOUTUBE
-        val next = episodes.drop(index + 1)
-            .firstOrNull { it.audioUrl.isNotBlank() || isYouTube } ?: return
-        openEpisode(next)
-    }
+    // 「播完接下一集」已全部由播放服务负责（界面销毁也要继续放），这里不再留一份。
 
     // ------------------------------------------------------------------
     // 0.4.0 下载
@@ -2125,25 +2253,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val deadline = System.currentTimeMillis() + minutes * 60_000L
         sleepDeadlineMs = deadline
         _ui.update { it.copy(sleepRemainingMs = minutes * 60_000L, sleepMinutes = minutes, sleepEndOfEpisode = false) }
+        // 真正的暂停交给播放服务：界面被清掉也会到点停。
+        PlaybackService.setSleep(getApplication(), minutes)
         sleepJob = viewModelScope.launch {
             delay(minutes * 60_000L)
-            controller?.pause()
             saveCurrentProgress()
             sleepDeadlineMs = null
             _ui.update { it.copy(sleepRemainingMs = null, sleepMinutes = null, sleepEndOfEpisode = false) }
         }
     }
 
-    /** “播完本集停”：集尾 STATE_ENDED 时暂停、不接下一首（见 playerListener）。 */
+    /** “播完本集停”：播到集尾只暂停、不接下一集（标记在播放服务里）。 */
     fun setSleepEndOfEpisode() {
         cancelSleepJob()
         sleepDeadlineMs = null
+        PlaybackService.sleepAtEndOfEpisode(getApplication())
         _ui.update { it.copy(sleepRemainingMs = null, sleepMinutes = null, sleepEndOfEpisode = true) }
     }
 
     fun cancelSleep() {
         cancelSleepJob()
         sleepDeadlineMs = null
+        PlaybackService.cancelSleep(getApplication())
         _ui.update { it.copy(sleepRemainingMs = null, sleepMinutes = null, sleepEndOfEpisode = false) }
     }
 
@@ -2164,14 +2295,150 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // 0.4.0 本机 ASR
     // ------------------------------------------------------------------
 
+    /**
+     * 识别任务结束后的收尾：按库里实际写到哪，决定算「跑完了」还是「留了半截」。
+     * 不依赖服务那一帧 DONE（StateFlow 会合掉中间值），所以取消、被杀也能对上。
+     */
+    private fun settleAsrResult(episodeId: String, episode: Episode) {
+        viewModelScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching { repo.asrCues(episodeId) }.getOrNull()
+            }.orEmpty()
+            val end = raw.maxOfOrNull { it.endMs } ?: 0L
+            val total = _ui.value.asrTotalMs
+            // 已经到片尾（留两秒容差给集尾静音）：记成跑完，别再提示「接着生成」。
+            if (end > 0L && total > 0L && end >= total - 2_000L) {
+                settingsStore.markAsrFinished(episodeId, end)
+            }
+            if (_ui.value.currentEpisode?.id == episodeId) loadTranscript(episode)
+        }
+    }
+
+    /** 正在识别的这一集：把已落盘的新段拉回来拼进字幕列表（不闪「加载中」）。 */
+    private fun refreshAsrCues(episode: Episode) {
+        val session = playSession
+        viewModelScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching { repo.asrCues(episode.id) }.getOrNull()
+            } ?: return@launch
+            if (session != playSession) return@launch
+            val cues = SubtitleSplitter.resegment(raw).flatMap { it.parts }
+            // 只在变多的时候刷：原地重排会让正在滚的字幕跳。
+            if (cues.size <= _ui.value.cues.size) return@launch
+            val analyzed = cues.maxOfOrNull { it.endMs } ?: 0L
+            _ui.update {
+                it.copy(
+                    cues = cues,
+                    transcriptSource = TranscriptSource.ASR,
+                    transcriptStatus = TranscriptStatus.Ready,
+                    asrAnalyzedMs = analyzed
+                )
+            }
+        }
+    }
+
+    /** 集 id → 标题：只用于 ASR 进度条上显示「正在给《…》生成」。 */
+    private fun episodeTitle(episodeId: String): String {
+        _ui.value.currentEpisode?.takeIf { it.id == episodeId }?.let { return it.title }
+        _ui.value.queue.firstOrNull { it.id == episodeId }?.let { return it.title }
+        for (episode in _ui.value.episodes) if (episode.id == episodeId) return episode.title
+        _ui.value.shows.forEach { show ->
+            runCatching { repo.episodesOf(show.id) }
+                .getOrDefault(emptyList())
+                .firstOrNull { it.id == episodeId }
+                ?.let { return it.title }
+        }
+        return ""
+    }
+
     /** 播放页“生成 AI 字幕”入口：前台 Service 里跑，可取消、可断点续跑。 */
     fun startAsr() {
         val episode = _ui.value.currentEpisode ?: return
+        // 正在给别的集跑：这边点了没反应会像“点了没动静”，明说一句。
+        val running = AsrService.state.value
+        if (running != null && running.episodeId != episode.id &&
+            (running.phase == AsrPhase.RUNNING ||
+                running.phase == AsrPhase.PREPARING ||
+                running.phase == AsrPhase.DOWNLOADING_MODEL)
+        ) {
+            android.widget.Toast.makeText(
+                getApplication(), "正在给另一集生成字幕，先取消那个再试", android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        // 已经整集转完了（或者只剩不到两秒），再点就是白跑一趟、还会报「没识别出有效语音」。
+        if (_ui.value.transcriptSource == TranscriptSource.ASR &&
+            _ui.value.asrTotalMs > 0 &&
+            _ui.value.asrAnalyzedMs >= _ui.value.asrTotalMs - 2_000L
+        ) {
+            settingsStore.markAsrFinished(episode.id, _ui.value.asrAnalyzedMs)
+            _ui.update { it.copy(asrComplete = true) }
+            android.widget.Toast.makeText(
+                getApplication(), "这一集已经转完了", android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         AsrService.start(getApplication(), episode.id)
     }
 
     fun cancelAsr() {
         AsrService.cancel(getApplication())
+    }
+
+    /**
+     * 删掉一集的 AI 字幕（节目页「⋮」菜单 / 播放页「重做」共用）。
+     * 记录在 Room 里，跟音频文件无关，所以「删除下载」删不掉它，只能走这里。
+     * 顺带清这集的译文缓存：字幕重识别后句子会变，旧译文留着只会按行错位。
+     *
+     * @param restart 删完立刻用当前模型档位从头重跑（播放页「重做」传 true）。
+     */
+    fun clearAsr(episodeId: String, restart: Boolean = false) {
+        val current = _ui.value.currentEpisode
+        // 正在跑的就是这一集：先停，不然删完服务还在往库里追加旧段。
+        if (current?.id == episodeId && _ui.value.asrPhase != AsrPhase.IDLE) {
+            AsrService.cancel(getApplication())
+        }
+        viewModelScope.launch {
+            runCatching { repo.clearAsrTranscript(episodeId) }
+            // 「已跑完」的标记跟着字幕一起清，重做之后要重新算。
+            settingsStore.clearAsrFinished(episodeId)
+            translationCache.clear(episodeId)
+            _ui.update { it.copy(asrEpisodeIds = it.asrEpisodeIds - episodeId) }
+            if (current?.id == episodeId) resetTranscriptToEmpty()
+            if (restart) AsrService.start(getApplication(), episodeId)
+        }
+    }
+
+    /** 当前集字幕区回到「没字幕」：识别从头开始，旧句子、旧译文一起清掉。 */
+    private fun resetTranscriptToEmpty() {
+        translationJob?.cancel()
+        transcriptJob?.cancel()
+        youtubeJob?.cancel()
+        summaryJob?.cancel()
+        playSession = (_ui.value.currentEpisode?.id ?: "") + "#" + System.currentTimeMillis()
+        _ui.update {
+            it.copy(
+                cues = emptyList(),
+                translated = emptyList(),
+                transcriptStatus = TranscriptStatus.Empty,
+                transcriptSource = TranscriptSource.NONE,
+                asrPhase = AsrPhase.IDLE,
+                asrProgress = 0f,
+                asrExtracting = false,
+                asrError = null,
+                asrAnalyzedMs = 0L,
+                asrTotalMs = 0L,
+                asrComplete = true,
+                translationStatus = TranslationStatus.Idle,
+                translationDone = 0,
+                translationTotal = 0,
+                translationEstimate = null,
+                summaryStatus = SummaryStatus.Idle,
+                summaryText = "",
+                summaryNote = "",
+                summaryError = null
+            )
+        }
     }
 
     // 设置页“提前下载模型”：与播放页按需下载走同一套 AsrModelManager，
@@ -2360,8 +2627,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val PLAYED_THRESHOLD_PERCENT = 95L
         /** 进度已经在这个百分比之后的集，再点开就从 0 播（已经听完，续播等于直接结束）。 */
         private const val RESUME_END_PERCENT = 98L
-        /** 点开后多久内 ENDED 算「秒完」——不当成听完，不自动接下一集。 */
-        private const val STALE_END_WINDOW_MS = 3_000L
         /** 总结分段：每段最多多少字符，太长就分段提要点再合成。 */
         private const val SUMMARY_CHUNK_CHARS = 6_000
     }
@@ -2381,3 +2646,4 @@ private suspend fun <T> ListenableFuture<T>.await(): T = suspendCancellableCorou
 /** TSV 单元格兜底：把 Tab / 换行 / 连续空白压成单个空格，别把 Anki 的列切坏。 */
 private fun tsv(value: String): String =
     value.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').replace(Regex(" {2,}"), " ").trim()
+
