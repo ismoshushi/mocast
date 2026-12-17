@@ -97,6 +97,7 @@ fun AppRoot(vm: AppViewModel) {
                     onSubmit = vm::addSubscription,
                     onOpenShow = vm::openShow,
                     onSettings = vm::openSettings,
+                    onOpenQueue = vm::openQueueDialog,
                     showMiniPlayer = showMiniPlayer
                 )
 
@@ -237,7 +238,7 @@ fun AppRoot(vm: AppViewModel) {
             }
 
             if (state.queueDialog) {
-                QueueDialog(
+                ListenLaterSheet(
                     state = state,
                     onDismiss = vm::dismissQueueDialog,
                     onPlay = { episode ->

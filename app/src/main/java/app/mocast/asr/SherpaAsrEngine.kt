@@ -99,13 +99,23 @@ class SherpaAsrEngine(
                 coroutineContext.ensureActive()
                 if (seg.endMs <= resumeFromMs) return // 续跑：已识别过的段跳过
                 if (!probeDone) {
-                    lockedLanguage = probeLanguage(seg) ?: "zh"
+                    val detected = probeLanguage(seg)
+                    // 探测段里没人声/纯音乐时探不出语言：跳过这一段，继续等下一段，
+                    // 不要一上来就默认锁中文把整集英文播客译成中文。
+                    if (detected == null) {
+                        onProgress(seg.endMs, totalMs)
+                        return
+                    }
+                    lockedLanguage = detected
                     probeDone = true
                 }
                 val lang = lockedLanguage ?: "zh"
                 val decoded = decodeSegment(seg, lang)
                 val whole = Cue(seg.startMs, seg.endMs, decoded.text.trim())
-                if (!filterState.shouldDrop(whole)) {
+                // 语言锁定为英文时冒出的中文是 Whisper 幻觉（漏出汉字乱码/整句翻译），直接丢；
+                // 锁定中文时夹英文词是正常现象，不拦。
+                val wrongScript = lang == "en" && looksChineseHallucination(decoded.text)
+                if (!wrongScript && !filterState.shouldDrop(whole)) {
                     // 一段解出来的是一整段话，这里按句子切开再上屏：
                     // 一句一条，跟官方字幕一样，不要几十秒一坨。
                     val pieces = if (decoded.words.isEmpty()) {
@@ -319,6 +329,18 @@ class SherpaAsrEngine(
         }
         if (lang != null) rebuildRecognizer(lang)
         return lang
+    }
+
+    /**
+     * 英文锁定下混出中文：Whisper 在噪音/音乐段上的典型幻觉（整句中文或汉字乱码）。
+     * 零星一个汉字且周围有正常英文的保留，成片中文或整句纯中文的判为幻觉。
+     */
+    private fun looksChineseHallucination(text: String): Boolean {
+        if (text.isBlank()) return false
+        val cjk = text.count { it in '\u4E00'..'\u9FFF' }
+        if (cjk == 0) return false
+        val latin = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+        return cjk >= 2 || latin == 0
     }
 
     // ---- VAD 喂数与取段 ----

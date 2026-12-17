@@ -8,7 +8,8 @@ import app.mocast.data.Cue
  * Whisper 在静音、音乐、片头曲上最容易“编”出台词，典型症状就三类：
  * 1. 空段（VAD 误判 + 模型硬编出空白/标点）；
  * 2. 同一句连续重复（同一句话在相邻段里一模一样地出现两三次）；
- * 3. 段内词语循环（一句话里同一个词滚雪球，例如“谢谢 谢谢 谢谢 谢谢……”）。
+ * 3. 段内词语循环（一句话里同一个词滚雪球，例如“谢谢 谢谢 谢谢 谢谢……”；
+ *    或短短语来回重复几遍，例如“比高的比高的比高的……”）。
  *
  * 规则是保守的：只在“高度疑似幻觉”时丢，宁可留一句可疑的真话，也不多删。
  * 中英文混说、口头禅（“然后然后”）、歌词重复都不在打击范围——
@@ -98,7 +99,22 @@ object HallucinationFilter {
         if (tokens.size < 4) return false
         val counts = tokens.groupingBy { it }.eachCount()
         val max = counts.maxOf { it.value }
-        return max * 1.0 / tokens.size >= 0.6
+        if (max * 1.0 / tokens.size >= 0.6) return true
+        // 多 token 周期重复：一整段小短语来回滚（"比高的比高的比高的……"），
+        // 单 token 占比看着不高，但拿短周期去套，绝大部分位置都对得上。
+        if (tokens.size >= 12) {
+            val maxPeriod = minOf(12, tokens.size / 3)
+            for (p in 1..maxPeriod) {
+                var same = 0
+                var total = 0
+                for (i in p until tokens.size) {
+                    total++
+                    if (tokens[i] == tokens[i - p]) same++
+                }
+                if (total > 0 && same * 1.0 / total >= 0.85) return true
+            }
+        }
+        return false
     }
 
     private fun tokenize(text: String): List<String> {

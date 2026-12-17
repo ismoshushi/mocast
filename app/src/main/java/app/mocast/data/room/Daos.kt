@@ -89,6 +89,22 @@ interface EpisodeDao {
     @Query("SELECT COUNT(*) FROM episodes WHERE showId = :showId")
     suspend fun countByShow(showId: String): Int
 
+    /**
+     * 最近听过：已听标记或听到一半有过进度的单集，按最近一次收听时间倒序。
+     * 时间取 playedAt 与进度 updatedAt 的较大值（标已听和实际播放都能排上来）。
+     */
+    @Query(
+        """
+        SELECT e.* FROM episodes e
+        LEFT JOIN progress p ON p.episodeId = e.id
+        WHERE e.played = 1 OR COALESCE(p.positionMs, 0) > 0
+        ORDER BY CASE WHEN COALESCE(e.playedAt, 0) >= COALESCE(p.updatedAt, 0)
+                      THEN COALESCE(e.playedAt, 0) ELSE COALESCE(p.updatedAt, 0) END DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun recentListened(limit: Int): List<EpisodeEntity>
+
     /** 已听标记（0.4.0 补项）：单集切换已听/未听，playedAt 由调用方给（标已听=现在，未听=0）。 */
     @Query("UPDATE episodes SET played = :played, playedAt = :playedAt WHERE id = :episodeId")
     suspend fun setPlayed(episodeId: String, played: Boolean, playedAt: Long)

@@ -244,6 +244,8 @@ data class UiState(
     val asrModelProgress: Float = 0f,
     // 0.4.0 补项：播放队列（持久化在 Room，重启后还在）
     val queue: List<Episode> = emptyList(),
+    /** 稍后听弹层「最近听过」页签的数据（打开弹层时现查）。 */
+    val recentListened: List<Episode> = emptyList(),
     val queueDialog: Boolean = false,
     // 0.4.0 补项：已听状态（每档节目的未听数，首页角标用）
     val unplayedCounts: Map<String, Int> = emptyMap(),
@@ -969,12 +971,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 从队列里点的单集就是“正在播的”，播了就出队（队列弹窗点播、播完自动接队首都走这里）。
         if (_ui.value.queue.any { it.id == episode.id }) removeFromQueue(episode.id)
         val show = _ui.value.shows.firstOrNull { it.id == episode.showId }
-        // 听完的集（进度停在结尾）再点开要从头播：否则 setMediaItem 一进去就贴着末尾，
-        // 播放器立刻 STATE_ENDED，接着自动接下一集，看起来就是「点已下载的没反应、跳到新的一集」。
-        val rawSaved = repo.progressOf(episode.id)
-        val saved = if (episode.durationSec > 0 &&
-            rawSaved >= episode.durationSec.toLong() * 1000L * RESUME_END_PERCENT / 100L
-        ) 0L else rawSaved
+        // 听完的集（已标已听，或进度停在结尾）再点开要从头播：否则 setMediaItem 一进去就贴着末尾，
+        // 播放器立刻 STATE_ENDED，接着自动接下一集，看起来就是「重听同一集没反应、直接跳过」（issue #4）。
+        // 判断不只看 RSS 的 durationSec（很多源没写=0，旧保护会失效）：
+        // 用库里最新的「已标已听」兜底；RSS 没给时长而本地有文件时，再探一次实际播放时长兜底。
+        val fresh = runCatching { repo.getEpisode(episode.id) }.getOrNull() ?: episode
+        val rawSaved = runCatching { repo.progressOf(episode.id) }.getOrDefault(0L)
+        val knownDurationMs = when {
+            episode.durationSec > 0 -> episode.durationSec * 1000L
+            // 只有真有进度要判断时才去探本地文件，避免每次点开都读一遍音频。
+            rawSaved > 0L -> runCatching { asrAudioDurationMs(episode) }.getOrDefault(0L)
+            else -> 0L
+        }
+        val resumeAtEnd = rawSaved > 0L && knownDurationMs > 0L &&
+            rawSaved >= knownDurationMs * RESUME_END_PERCENT / 100L
+        val startFromZero = fresh.played || resumeAtEnd
+        if (startFromZero && rawSaved > 0L) {
+            // 残留的末尾进度顺手清掉，免得下次又读到。
+            viewModelScope.launch(Dispatchers.IO) { runCatching { roomStore.clearProgress(episode.id) } }
+        }
+        val saved = if (startFromZero) 0L else rawSaved
         episodeOpenedAt = System.currentTimeMillis()
         playedSinceOpen = false
         _ui.update {
@@ -2178,7 +2194,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openQueueDialog() = _ui.update { it.copy(queueDialog = true) }
+    fun openQueueDialog() {
+        _ui.update { it.copy(queueDialog = true) }
+        // 「最近听过」每次打开弹层现查一次，听完一集回来列表就是新的。
+        viewModelScope.launch {
+            val recent = runCatching { roomStore.recentListened() }.getOrDefault(emptyList())
+            _ui.update { it.copy(recentListened = recent) }
+        }
+    }
 
     fun dismissQueueDialog() = _ui.update { it.copy(queueDialog = false) }
 
@@ -2569,16 +2592,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val episode = _ui.value.currentEpisode ?: return
         val c = controller ?: return
         if (c.currentMediaItem?.mediaId != episode.id) return
+        // 播完的结尾位置不落库：留着它下次点开一进来就 ENDED，被当成播完跳下一集。
+        if (c.playbackState == Player.STATE_ENDED) return
         val pos = c.currentPosition
+        val dur = c.duration
+        if (dur > 0 && pos >= dur - END_SAVE_GUARD_MS) return
         viewModelScope.launch(Dispatchers.IO) { runCatching { repo.saveProgress(episode.id, pos) } }
     }
 
     private fun saveCurrentProgress() {
         val episode = _ui.value.currentEpisode ?: return
         val c = controller ?: return
-        if (c.currentMediaItem?.mediaId == episode.id) {
-            repo.saveProgress(episode.id, c.currentPosition)
-        }
+        if (c.currentMediaItem?.mediaId != episode.id) return
+        if (c.playbackState == Player.STATE_ENDED) return
+        val pos = c.currentPosition
+        val dur = c.duration
+        if (dur > 0 && pos >= dur - END_SAVE_GUARD_MS) return
+        repo.saveProgress(episode.id, pos)
     }
 
     private fun syncDuration() {
@@ -2628,6 +2658,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val PLAYED_THRESHOLD_PERCENT = 95L
         /** 进度已经在这个百分比之后的集，再点开就从 0 播（已经听完，续播等于直接结束）。 */
         private const val RESUME_END_PERCENT = 98L
+        /** 进度离结尾不到这个距离就不写库：避免把「快播完」的末尾位置当成续播点。 */
+        private const val END_SAVE_GUARD_MS = 500L
         /** 总结分段：每段最多多少字符，太长就分段提要点再合成。 */
         private const val SUMMARY_CHUNK_CHARS = 6_000
     }

@@ -154,18 +154,31 @@ class RoomStore : AsrTranscriptStore {
         db.episodeDao().getById(episodeId)?.toEpisode()
     }
 
-    /** 空 episodeId 直接丢弃（与旧 Store.saveProgress 的守卫一致）。 */
+    /**
+     * 空 episodeId 直接丢弃（与旧 Store.saveProgress 的守卫一致）。
+     * positionMs <= 0 视为「没有进度」：直接删掉 progress 行，不写一条 0 记录。
+     */
     fun saveProgress(episodeId: String, positionMs: Long) {
         if (episodeId.isBlank()) return
         io {
-            db.progressDao().upsert(
-                ProgressEntity(
-                    episodeId = episodeId,
-                    positionMs = positionMs,
-                    updatedAt = System.currentTimeMillis()
+            if (positionMs <= 0L) {
+                db.progressDao().deleteByEpisode(episodeId)
+            } else {
+                db.progressDao().upsert(
+                    ProgressEntity(
+                        episodeId = episodeId,
+                        positionMs = positionMs,
+                        updatedAt = System.currentTimeMillis()
+                    )
                 )
-            )
+            }
         }
+    }
+
+    /** 清掉一集的播放进度（播完、标未听、从头重听时用），下次点开从 0 开始。 */
+    fun clearProgress(episodeId: String) {
+        if (episodeId.isBlank()) return
+        io { db.progressDao().deleteByEpisode(episodeId) }
     }
 
     /** 无记录返回 0L（与旧 Store.progressOf 一致）。 */
@@ -177,7 +190,10 @@ class RoomStore : AsrTranscriptStore {
     // 已听（0.4.0 补项）
     // ------------------------------------------------------------------
 
-    /** 标已听/未听；标已听时 playedAt=现在，标未听时 playedAt 清 0。 */
+    /**
+     * 标已听/未听；标已听时 playedAt=现在，标未听时 playedAt 清 0。
+     * 标未听同时清掉播放进度：否则点开这集还会接着「结尾」续播，一进去就结束跳下一集。
+     */
     fun setPlayed(episodeId: String, played: Boolean) {
         if (episodeId.isBlank()) return
         io {
@@ -186,12 +202,18 @@ class RoomStore : AsrTranscriptStore {
                 played,
                 if (played) System.currentTimeMillis() else 0L
             )
+            if (!played) db.progressDao().deleteByEpisode(episodeId)
         }
     }
 
     /** 每档节目的未听数（首页角标用）。 */
     fun countUnplayedByShow(): Map<String, Int> = io {
         db.episodeDao().countUnplayedByShow().associate { it.showId to it.unplayed }
+    }
+
+    /** 最近听过（稍后听弹层「最近听过」页签用）：按最近收听时间倒序，最多 50 条。 */
+    fun recentListened(limit: Int = 50): List<Episode> = io {
+        db.episodeDao().recentListened(limit).map { it.toEpisode() }
     }
 
     // ------------------------------------------------------------------

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Podcasts
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.WatchLater
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +64,8 @@ fun HomeScreen(
     onSubmit: (String) -> Unit,
     onOpenShow: (String) -> Unit,
     onSettings: () -> Unit,
+    /** 首页右上角「稍后听」入口：不管有没有正在播的集，都能打开底部列表。 */
+    onOpenQueue: () -> Unit = {},
     /** 迷你播放条出现时列表底部留空，避免被播放条盖住。 */
     showMiniPlayer: Boolean = false
 ) {
@@ -88,6 +91,9 @@ fun HomeScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onOpenQueue) {
+                        Icon(Icons.Outlined.WatchLater, contentDescription = "稍后听")
+                    }
                     IconButton(onClick = onAddClick) {
                         Icon(Icons.Default.Add, contentDescription = "添加订阅")
                     }

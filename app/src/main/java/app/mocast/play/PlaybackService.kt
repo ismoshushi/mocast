@@ -45,8 +45,7 @@ class PlaybackService : MediaSessionService() {
     /** 收听统计：未落库的毫秒零头 + 上一次累加的墙钟时间（elapsedRealtime）。 */
     private var listenPendingMs = 0L
     private var listenLastAt = 0L
-    /** 这一集是什么时候换上来、换上之后有没有真的播起来（判断「一点就完」用）。 */
-    private var itemSetAt = 0L
+    /** 这一集换上来之后有没有真的播起来（判断「一点就完」用）。 */
     private var playedSinceItemSet = false
     /** 睡眠定时：倒计时任务；「播完本集停」用 sleepEndOfEpisode 标记。 */
     private var sleepJob: Job? = null
@@ -84,8 +83,9 @@ class PlaybackService : MediaSessionService() {
                 flushListen()
                 listenLastAt = if (exo.isPlaying) android.os.SystemClock.elapsedRealtime() else 0L
                 persistProgress()
-                itemSetAt = System.currentTimeMillis()
-                playedSinceItemSet = exo.isPlaying
+                // 新换上的集还没真正播过，等 onIsPlayingChanged(true) 再置 true；
+                // 不能用 exo.isPlaying 猜，上一集还可能残留着 true。
+                playedSinceItemSet = false
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -126,8 +126,10 @@ class PlaybackService : MediaSessionService() {
     /**
      * 播完这一集之后怎么办：
      * - 「播完本集停」：只暂停，清掉标记；
-     * - 刚换上来、还没真正播过就到结尾：是进度贴着文件末尾（或文件放不出来），重头播，不接下一集；
-     * - 正常听完：标已听，队列有货接队首，否则接同一节目的下一集（只接有本地文件或直链的集）。
+     * - 换上来还没真正播过就到结尾：旧进度贴着文件末尾（或文件放不出来），
+     *   直接从 0 重播，不接下一集；
+     * - 正常听完：清掉这一集的进度（不留结尾位置）、标已听，队列有货接队首，
+     *   否则接同一节目的下一集（只接有本地文件或直链的集）。
      *
      * 全程在主线程；查库切 IO，回到主线程再动 ExoPlayer。
      */
@@ -137,16 +139,21 @@ class PlaybackService : MediaSessionService() {
         if (sleepEndOfEpisode) {
             sleepEndOfEpisode = false
             exo.pause()
-            saveNow()
+            // 播到集尾停：进度也清掉，下回点开从头播，而不是从末尾续播秒结束。
+            scope.launch { runCatching { store.clearProgress(currentId) } }
             return
         }
-        if (!playedSinceItemSet && System.currentTimeMillis() - itemSetAt < STALE_END_WINDOW_MS) {
+        if (!playedSinceItemSet) {
+            // 还没真播过就 ENDED：起点在图尾或起点越界，重头播；置 true 防止死循环。
             exo.seekTo(0)
             exo.play()
             playedSinceItemSet = true
             return
         }
         scope.launch {
+            // 播完把进度清掉：留一个「=文件末尾」的进度，下次点开同一集一 prepare 就 ENDED，
+            // 会被当成正常播完又跳下一集（issue #4）。
+            runCatching { store.clearProgress(currentId) }
             runCatching { store.setPlayed(currentId, true) }
             val next = withContext(Dispatchers.IO) { pickNext(currentId) }
             if (next != null) playEpisode(next) else saveNow()
@@ -193,7 +200,6 @@ class PlaybackService : MediaSessionService() {
         exo.setMediaItem(item, 0L)
         exo.prepare()
         exo.play()
-        itemSetAt = System.currentTimeMillis()
         playedSinceItemSet = false
     }
 
@@ -249,12 +255,16 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    /** 在主线程抓「哪一集、听到哪」；抓不到（没在播、位置为 0）返回 null。 */
+    /** 在主线程抓「哪一集、听到哪」；抓不到（没在播、位置为 0、已经播到结尾）返回 null。 */
     private fun snapshot(): Pair<String, Long>? {
         val p = player ?: return null
         val id = p.currentMediaItem?.mediaId ?: return null
         val pos = p.currentPosition
         if (id.isBlank() || pos <= 0) return null
+        // 播到结尾的位置不落库：留着它下次点开一进来就 ENDED，算播完跳下一集（issue #4）。
+        if (p.playbackState == Player.STATE_ENDED) return null
+        val dur = p.duration
+        if (dur > 0 && pos >= dur - 500L) return null
         return id to pos
     }
 
@@ -272,8 +282,6 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         private const val PROGRESS_INTERVAL_MS = 10_000L
-        /** 换上来 3 秒内就 ENDED 且没真播过：判定为进度越界，重头播而不是接下一集。 */
-        private const val STALE_END_WINDOW_MS = 3_000L
         private const val ACTION_SET_SLEEP = "app.mocast.action.SET_SLEEP"
         private const val ACTION_CANCEL_SLEEP = "app.mocast.action.CANCEL_SLEEP"
         private const val ACTION_SLEEP_END_OF_EPISODE = "app.mocast.action.SLEEP_END_OF_EPISODE"
